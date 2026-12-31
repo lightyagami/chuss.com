@@ -35,25 +35,28 @@ Half of the test split uses **unseen piece themes** (`kosal`, `tatiana`) and **u
 | **Browser Inference (`onnxruntime-web` WASM)** | **`~155 ms / pass`** |
 
 ### 2. Ablation: Single-Pass vs Two-Pass Crop-and-Redetect
-Letterboxing a wide desktop screenshot (with sidebars/margins) directly to `416×416` shrinks pieces and drops recall. Adding a second YOLO pass on the localized board crop restores full `416×416` resolution on the 8×8 grid:
+Letterboxing a wide desktop screenshot (1080p / 1440p with sidebars or margins) directly to `416×416` shrinks pieces and drops recall. Localizing the board via **multi-scale 2D checkerboard search** (up to 640px working width, combining top-K Sobel edge peaks with per-row/column checkerboard border verification) and running a second YOLO pass on the tightly cropped board restores full `416×416` resolution on the 8×8 grid.
 
-| Benchmark | Single-Pass Exact FEN | Two-Pass Exact FEN | Single-Pass Square Acc | Two-Pass Square Acc |
+#### Held-out Synthetic Test (`evaluate.py --split test`)
+| Split | Single-Pass Exact FEN | Two-Pass Exact FEN | Single-Pass Square Acc | Two-Pass Square Acc |
 | --- | --- | --- | --- | --- |
-| Synthetic Test — Overall (`n=160`) | 95.6% (153/160) | **99.4% (159/160)** | 99.93% | **99.99%** |
-| Synthetic Test — In-Domain (`n=80`) | 97.5% (78/80) | **98.8% (79/80)** | 99.96% | **99.98%** |
-| Synthetic Test — Unseen Themes (`n=80`) | 93.8% (75/80) | **100.0% (80/80)** | 99.90% | **100.00%** |
-| Real Lichess Full-Page Screenshots (`n=3`) | 100.0% (3/3) | **100.0% (3/3)** | 100.00% | **100.00%** |
-| Real Lichess + 1920×1080 Dark Margin (`n=3`) | **0.0% (0/3)** | **100.0% (3/3)** | 61.98% | **100.00%** |
+| Overall (`n=160`) | 95.6% (153/160) | **99.4% (159/160)** | 99.93% | **99.99%** |
+| In-Domain (`n=80`) | 97.5% (78/80) | **98.8% (79/80)** | 99.96% | **99.98%** |
+| Unseen Themes (`n=80`) | 93.8% (75/80) | **100.0% (80/80)** | 99.90% | **100.00%** |
 
-Per-screenshot breakdown on wide-margined (1920×1080) real Lichess screenshots:
+#### Real Lichess Screenshots Across Resolutions & Placements (`benchmark_margins.py --backend onnx`)
+Reproduce these exact numbers directly with `.venv/bin/python benchmark_margins.py --backend onnx`:
 
-| Screenshot | Original (1-pass) | 1920×1080 Margin (1-pass) | 1920×1080 Margin (2-pass) |
-| --- | --- | --- | --- |
-| `lichess_opening.png` | 64/64 | 33/64 | **64/64** |
-| `lichess_middlegame.png` | 64/64 | 34/64 | **64/64** |
-| `lichess_endgame.png` | 64/64 | 52/64 | **64/64** |
+| Scenario | 1-Pass Exact | **2-Pass Exact** | 1-Pass Sq% | **2-Pass Sq%** | Per-Image (2-pass) |
+| --- | --- | --- | --- | --- | --- |
+| `original` | 3/3 (100.0%) | **3/3 (100.0%)** | 100.00% | **100.00%** | `opening:64/64, middlegame:64/64, endgame:64/64` |
+| `1080p_center` (1920×1080) | 0/3 (0.0%) | **3/3 (100.0%)** | 60.42% | **100.00%** | `opening:64/64, middlegame:64/64, endgame:64/64` |
+| `1080p_top_left` (1920×1080) | 0/3 (0.0%) | **3/3 (100.0%)** | 64.06% | **100.00%** | `opening:64/64, middlegame:64/64, endgame:64/64` |
+| `1080p_bottom_right` (1920×1080) | 0/3 (0.0%) | **3/3 (100.0%)** | 64.06% | **100.00%** | `opening:64/64, middlegame:64/64, endgame:64/64` |
+| `1440p_center` (2560×1440) | 0/3 (0.0%) | **3/3 (100.0%)** | 60.42% | **100.00%** | `opening:64/64, middlegame:64/64, endgame:64/64` |
+| `1440p_top_left` (2560×1440) | 0/3 (0.0%) | **3/3 (100.0%)** | 59.90% | **100.00%** | `opening:64/64, middlegame:64/64, endgame:64/64` |
 
-> Want to expand the real-world benchmark? Drop additional Chess.com or mobile screenshots into `vision/real_screenshots/` with their ground-truth placements in `ground_truth.json` and re-run `evaluate.py`.
+> Want to expand the real-world benchmark? Drop additional Chess.com or mobile screenshots into `vision/real_screenshots/` with their ground-truth placements in `ground_truth.json` and re-run `evaluate.py` and `benchmark_margins.py`.
 
 ---
 
@@ -103,5 +106,5 @@ uv pip install --python .venv/bin/python ultralytics opencv-python-headless pyth
 
 ## Licensing & Third-Party Assets
 
-- **YOLO11n & Trained Weights (`public/models/chess_yolo.onnx`):** Trained with [Ultralytics](https://github.com/ultralytics/ultralytics), which is licensed under **AGPL-3.0** (their terms apply to models trained with Ultralytics unless a separate commercial license is obtained). If you distribute this repository or deployed weights publicly, ensure your root repository license is AGPL-3.0 compatible (or swap the detector backbone to an Apache-2.0 / MIT model such as RT-DETR or YOLOX).
+- **Repository License ([LICENSE](../LICENSE)):** Licensed under **GNU AGPL-3.0** to match [Ultralytics](https://github.com/ultralytics/ultralytics) YOLO11 and its trained weights (`public/models/chess_yolo.onnx`). If you later want a permissive MIT/Apache-2.0 license for the repository, swap the detector backbone to an Apache-2.0 / MIT model such as RT-DETR or YOLOX.
 - **Synthetic Training Piece Themes (`fetch_assets.py`):** Fetched dynamically at dataset-generation time from [lichess-org/lila](https://github.com/lichess-org/lila/tree/master/public/piece) and **not** committed to this repo. Individual themes carry their respective open-source licenses (e.g. `cburnett` CC BY-SA 3.0 / GPLv2+, `merida`/`alpha`/`leipzig` GPLv2+ / free-use — see `lila`'s `COPYING.md`).

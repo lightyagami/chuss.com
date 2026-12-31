@@ -76,6 +76,7 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
 
   const fenInput = fenOverride ?? rebuilt?.fen ?? '';
   const activeCastling = rebuilt?.castling ?? '-';
+  const plausibleCastling = rebuilt?.plausibleCastling ?? '-';
   const fenValidation = useMemo(
     () => (fenInput ? validateFenPosition(fenInput) : { valid: false, error: null }),
     [fenInput]
@@ -369,18 +370,26 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
             <div className="flex items-center gap-1 text-slate-600 dark:text-zinc-400">
               <span>Castle:</span>
               {CASTLING_FLAGS.map((flag) => {
-                const enabled = activeCastling.includes(flag);
+                const allowed = plausibleCastling.includes(flag);
+                const enabled = allowed && activeCastling.includes(flag);
                 return (
                   <button
                     key={flag}
                     type="button"
+                    disabled={!allowed}
                     onClick={() => handleToggleCastling(flag)}
                     className={`w-5 h-5 rounded font-mono text-[10px] font-semibold border transition ${
-                      enabled
-                        ? 'bg-slate-900 dark:bg-sky-500 border-slate-900 dark:border-sky-500 text-white dark:text-slate-950'
-                        : 'bg-white dark:bg-zinc-800 border-slate-300 dark:border-zinc-700 text-slate-400 dark:text-zinc-500'
+                      !allowed
+                        ? 'bg-slate-100 dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 text-slate-300 dark:text-zinc-700 cursor-not-allowed'
+                        : enabled
+                          ? 'bg-slate-900 dark:bg-sky-500 border-slate-900 dark:border-sky-500 text-white dark:text-slate-950'
+                          : 'bg-white dark:bg-zinc-800 border-slate-300 dark:border-zinc-700 text-slate-400 dark:text-zinc-500'
                     }`}
-                    title={`Toggle castling right ${flag}`}
+                    title={
+                      allowed
+                        ? `Toggle castling right ${flag}`
+                        : `Unavailable (${flag} king/rook not on home square)`
+                    }
                   >
                     {flag}
                   </button>

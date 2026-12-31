@@ -85,91 +85,100 @@ def _line_strength(profile: np.ndarray) -> np.ndarray:
     return pooled
 
 
-def _axis_candidates(
+def _top_axis_candidates(
     pooled: np.ndarray,
     step: int,
     det_centers: np.ndarray | None = None,
-    image_size: int = 0,
     scale: float = 1.0,
-) -> tuple[int, float]:
-    """Return best (start, score) for a fixed square step along one axis."""
+    top_k: int = 3,
+) -> list[tuple[int, float]]:
+    """Return top-K well-separated (start, score) candidates for a fixed square step."""
     span = step * 8
     n = len(pooled)
-    if span >= n:
-        return 0, -1.0
+    if span > n:
+        return []
+    if span == n:
+        starts = np.array([0], dtype=np.int32)
+    else:
+        starts = np.arange(0, n - span + 1, dtype=np.int32)
 
-    # Vectorize across all valid starting positions
-    starts = np.arange(0, n - span, dtype=np.int32)
-    # 7 inner boundaries + weighted outer 2 boundaries
     line_scores = np.zeros(len(starts), dtype=np.float64)
     for k in range(1, 8):
         line_scores += pooled[starts + k * step]
-    line_scores += 0.65 * (pooled[starts] + pooled[starts + span])
+    outer_end = np.minimum(n - 1, starts + span)
+    line_scores += 0.65 * (pooled[starts] + pooled[outer_end])
     line_scores /= 8.3
 
-    # Also penalize putting strong edge lines halfway between our grid lines (half-step shift)
     mid_scores = np.zeros(len(starts), dtype=np.float64)
-    half = step // 2
+    half = max(1, step // 2)
     for k in range(8):
-        mid_scores += pooled[starts + k * step + half]
+        mid_scores += pooled[np.minimum(n - 1, starts + k * step + half)]
     mid_scores /= 8.0
     score = line_scores - 0.35 * mid_scores
 
     if det_centers is not None and len(det_centers) > 0:
-        # Score how well detected pieces fall inside [start, start + span] and near cell centers.
-        # Outlier-robust: uses soft inlier fraction so 1-3 UI icons outside the board
-        # (e.g., Lichess logo / navbar buttons) never pull the board box off the real grid.
         scaled_c = det_centers * scale
         rel = scaled_c[None, :] - starts[:, None]
         inside = (rel >= 0.0) & (rel <= span)
         frac_inside = inside.mean(axis=1)
-        phase = np.abs(((rel / step) % 1.0) - 0.5)  # 0 = centered, 0.5 = on line
+        phase = np.abs(((rel / step) % 1.0) - 0.5)
         centering = 1.0 - 2.0 * np.mean(np.where(inside, phase, 0.5), axis=1)
-        score = score + 0.85 * centering + 1.10 * frac_inside
+        # Keep piece weight moderate so strong checkerboard edges still win even
+        # when Pass-1 YOLO misses pieces on small 1080p/1440p boards.
+        score = score + 0.55 * centering + 0.65 * frac_inside
 
-    best_idx = int(np.argmax(score))
-    return int(starts[best_idx]), float(score[best_idx])
+    order = np.argsort(score)[::-1]
+    picked: list[tuple[int, float]] = []
+    min_sep = max(4, step // 2)
+    for idx in order:
+        st = int(starts[idx])
+        if all(abs(st - prev_st) >= min_sep for prev_st, _ in picked):
+            picked.append((st, float(score[idx])))
+            if len(picked) >= top_k:
+                break
+    return picked
 
 
 def _checkerboard_score(gray: np.ndarray, x0: int, y0: int, step: int) -> float:
     """Score alternating light/dark square intensity consistency inside an 8x8 candidate.
 
-    Uses per-row and per-column minimum contrast so a shifted box that includes a
-    solid background margin row/column is strongly penalized.
+    Vectorized over the 8x8 grid; uses per-row and per-column minimum contrast so a
+    shifted box that includes a solid background margin row/column is strongly penalized.
     """
     h, w = gray.shape[:2]
-    if x0 < 0 or y0 < 0 or x0 + 8 * step > w or y0 + 8 * step > h or step < 6:
+    span = 8 * step
+    if x0 < 0 or y0 < 0 or x0 + span > w or y0 + span > h or step < 6:
         return 0.0
     m = max(1, step // 4)
-    grid = np.zeros((8, 8), dtype=np.float64)
-    for r in range(8):
-        for c in range(8):
-            sy0 = y0 + r * step + m
-            sy1 = y0 + (r + 1) * step - m
-            sx0 = x0 + c * step + m
-            sx1 = x0 + (c + 1) * step - m
-            if sy1 > sy0 and sx1 > sx0:
-                grid[r, c] = float(np.median(gray[sy0:sy1, sx0:sx1]))
+    # Vectorized 8x8 inner-square medians in one NumPy operation (~30x faster than nested loops)
+    patch = gray[y0 : y0 + span, x0 : x0 + span].reshape(8, step, 8, step)[:, m : step - m, :, m : step - m]
+    grid = np.median(patch.transpose(0, 2, 1, 3).reshape(8, 8, -1), axis=2)
 
-    even_vals = grid[(np.arange(8)[:, None] + np.arange(8)[None, :]) % 2 == 0]
-    odd_vals = grid[(np.arange(8)[:, None] + np.arange(8)[None, :]) % 2 == 1]
-    global_diff = abs(float(np.median(even_vals)) - float(np.median(odd_vals)))
+    parity = (np.arange(8)[:, None] + np.arange(8)[None, :]) % 2
+    med_even = float(np.median(grid[parity == 0]))
+    med_odd = float(np.median(grid[parity == 1]))
+    global_diff = abs(med_even - med_odd)
+    sign = 1.0 if med_even >= med_odd else -1.0
 
-    # Signed alternation along every row and every column (strictly rejects background rows/cols!)
-    sign = 1.0 if float(np.median(even_vals)) >= float(np.median(odd_vals)) else -1.0
-    row_diffs = []
-    col_diffs = []
-    for i in range(8):
-        re = grid[i, 0::2] if i % 2 == 0 else grid[i, 1::2]
-        ro = grid[i, 1::2] if i % 2 == 0 else grid[i, 0::2]
-        row_diffs.append(sign * (float(np.median(re)) - float(np.median(ro))))
-        ce = grid[0::2, i] if i % 2 == 0 else grid[1::2, i]
-        co = grid[1::2, i] if i % 2 == 0 else grid[0::2, i]
-        col_diffs.append(sign * (float(np.median(ce)) - float(np.median(co))))
+    # Signed alternation along every row and every column (rejects solid background rows/cols!)
+    even_rows_e = np.median(grid[0::2, 0::2], axis=1)
+    even_rows_o = np.median(grid[0::2, 1::2], axis=1)
+    odd_rows_e = np.median(grid[1::2, 1::2], axis=1)
+    odd_rows_o = np.median(grid[1::2, 0::2], axis=1)
+    row_diffs = np.empty(8, dtype=np.float64)
+    row_diffs[0::2] = sign * (even_rows_e - even_rows_o)
+    row_diffs[1::2] = sign * (odd_rows_e - odd_rows_o)
 
-    min_edge_diff = min(row_diffs[0], row_diffs[-1], col_diffs[0], col_diffs[-1])
-    min_all_diff = min(min(row_diffs), min(col_diffs))
-    # Combine global contrast + strict border-row/col alternation check
+    even_cols_e = np.median(grid[0::2, 0::2], axis=0)
+    even_cols_o = np.median(grid[1::2, 0::2], axis=0)
+    odd_cols_e = np.median(grid[1::2, 1::2], axis=0)
+    odd_cols_o = np.median(grid[0::2, 1::2], axis=0)
+    col_diffs = np.empty(8, dtype=np.float64)
+    col_diffs[0::2] = sign * (even_cols_e - even_cols_o)
+    col_diffs[1::2] = sign * (odd_cols_e - odd_cols_o)
+
+    min_edge_diff = float(min(row_diffs[0], row_diffs[-1], col_diffs[0], col_diffs[-1]))
+    min_all_diff = float(min(row_diffs.min(), col_diffs.min()))
     return float(
         0.35 * min(1.0, max(0.0, global_diff) / 40.0)
         + 0.45 * min(1.0, max(-1.0, min_edge_diff) / 25.0)
@@ -181,10 +190,12 @@ def detect_board_box(
     image_bgr: np.ndarray,
     detections: Sequence[Detection] | None = None,
 ) -> tuple[tuple[float, float, float, float], str, float]:
-    """Locate the chessboard square (x1, y1, x2, y2) via joint 2D grid + piece alignment."""
+    """Locate the chessboard square (x1, y1, x2, y2) via multi-scale 2D checkerboard search."""
     h, w = image_bgr.shape[:2]
 
-    scale = min(1.0, 320.0 / max(h, w))
+    # Use up to 640px max dimension so even a 500px board on a 2560x1440 monitor
+    # retains ~16px/square for crisp Sobel grid lines and checkerboard sampling.
+    scale = min(1.0, 640.0 / max(h, w))
     small = cv2.resize(image_bgr, (int(round(w * scale)), int(round(h * scale)))) if scale < 1.0 else image_bgr
     sh, sw = small.shape[:2]
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -201,72 +212,98 @@ def detect_board_box(
     det_ys = np.array([d.y1 + d.height * 0.56 for d in grid_dets], dtype=np.float64) if grid_dets else None
 
     min_dim = min(sh, sw)
-    min_step = max(12, int(min_dim * 0.045))
-    max_step = max(min_step + 1, int(min_dim * 0.125))
+    min_step = max(10, int(min_dim * 0.032))
+    max_step = max(min_step + 1, min_dim // 8)
 
     best_total = -1e9
     best_box = (0.0, 0.0, float(w), float(h))
     best_checker = 0.0
+    best_step = min_step
+    best_xy = (0, 0)
 
-    # Jointly search square step size (enforces exact 1:1 grid spacing across X and Y!)
-    # Check small +/- 1-square shifts around the peak against the strict 2D checkerboard border score.
+    # Jointly search square step size across top-K X/Y edge peaks (handles 1080p/1440p & any placement!)
     for step in range(min_step, max_step + 1):
         span = step * 8
-        if span >= sw or span >= sh:
-            if span == sw or span == sh:
-                pass
-            else:
-                continue
-        x0, sx = _axis_candidates(px, step, det_xs, w, scale)
-        y0, sy = _axis_candidates(py, step, det_ys, h, scale)
-        if sx < -1.0 or sy < -1.0:
-            continue
-        best_local = (-1e9, x0, y0, 0.0)
-        for dx in (-step, 0, step):
-            cx0 = x0 + dx
+        if span > sw or span > sh:
+            break
+        # Combine pure edge-only top peaks + detection-guided top peaks so missing Pass-1
+        # detections on small boards never hide the true checkerboard.
+        x_cands = _top_axis_candidates(px, step, det_xs, scale, top_k=3)
+        y_cands = _top_axis_candidates(py, step, det_ys, scale, top_k=3)
+        if det_xs is not None and len(det_xs) > 0:
+            for st, sc in _top_axis_candidates(px, step, None, scale, top_k=2):
+                if all(abs(st - p[0]) >= max(4, step // 2) for p in x_cands):
+                    x_cands.append((st, sc))
+            for st, sc in _top_axis_candidates(py, step, None, scale, top_k=2):
+                if all(abs(st - p[0]) >= max(4, step // 2) for p in y_cands):
+                    y_cands.append((st, sc))
+
+        for x0, sx in x_cands:
+            for y0, sy in y_cands:
+                chk = _checkerboard_score(gray, x0, y0, step)
+                if chk < 0.25:
+                    continue
+                inlier_bonus = 0.0
+                if det_xs is not None and len(det_xs) > 0:
+                    in_x = (det_xs * scale >= x0 - 4.0) & (det_xs * scale <= x0 + span + 4.0)
+                    in_y = (det_ys * scale >= y0 - 4.0) & (det_ys * scale <= y0 + span + 4.0)
+                    inlier_bonus = 0.70 * float(np.mean(in_x & in_y))
+                total = 0.45 * (sx + sy) + 1.45 * chk + inlier_bonus
+                if total > best_total:
+                    best_total = total
+                    best_checker = chk
+                    best_step = step
+                    best_xy = (x0, y0)
+                    best_box = (x0 / scale, y0 / scale, (x0 + span) / scale, (y0 + span) / scale)
+
+    # Local +/- 1-square refinement around the best checkerboard candidate (fixes empty rank/file shift)
+    if best_total > -1e8:
+        span = best_step * 8
+        rx0, ry0 = best_xy
+        for dx in (-best_step, 0, best_step):
+            cx0 = rx0 + dx
             if cx0 < 0 or cx0 + span > sw:
                 continue
-            for dy in (-step, 0, step):
-                cy0 = y0 + dy
+            for dy in (-best_step, 0, best_step):
+                cy0 = ry0 + dy
                 if cy0 < 0 or cy0 + span > sh:
+                    continue
+                if dx == 0 and dy == 0:
+                    continue
+                chk = _checkerboard_score(gray, cx0, cy0, best_step)
+                if chk < 0.30:
                     continue
                 inlier_bonus = 0.0
                 if det_xs is not None and len(det_xs) > 0:
                     in_x = (det_xs * scale >= cx0 - 4.0) & (det_xs * scale <= cx0 + span + 4.0)
                     in_y = (det_ys * scale >= cy0 - 4.0) & (det_ys * scale <= cy0 + span + 4.0)
-                    inlier_frac = float(np.mean(in_x & in_y))
-                    if inlier_frac < 0.70:
-                        continue
-                    inlier_bonus = 0.90 * inlier_frac
-                chk = _checkerboard_score(gray, cx0, cy0, step)
-                shift_pen = 0.0 if (dx == 0 and dy == 0) else 0.02
-                local_score = 0.5 * (sx + sy) + 1.15 * chk + inlier_bonus - shift_pen
-                if local_score > best_local[0]:
-                    best_local = (local_score, cx0, cy0, chk)
-        total, bx0_s, by0_s, chk = best_local
-        if total > best_total:
-            best_total = total
-            best_checker = chk
-            best_box = (bx0_s / scale, by0_s / scale, (bx0_s + span) / scale, (by0_s + span) / scale)
+                    inlier_bonus = 0.70 * float(np.mean(in_x & in_y))
+                # Recompute line scores at shifted box
+                sx = float(np.mean([px[cx0 + k * best_step] for k in range(1, 8)]))
+                sy = float(np.mean([py[cy0 + k * best_step] for k in range(1, 8)]))
+                total = 0.45 * (sx + sy) + 1.45 * chk + inlier_bonus - 0.01
+                if total > best_total:
+                    best_total = total
+                    best_checker = chk
+                    best_box = (cx0 / scale, cy0 / scale, (cx0 + span) / scale, (cy0 + span) / scale)
 
     # Also evaluate exact full-square candidate for tightly cropped boards
     if max(w, h) / max(1, min(w, h)) <= 1.05:
         side = min(sw, sh)
         full_step = side / 8.0
         full_chk = _checkerboard_score(gray, 0, 0, int(full_step))
-        full_score = 0.55 * full_chk
+        full_score = 1.45 * full_chk
         if det_xs is not None and len(det_xs) > 0:
             phx = np.abs((((det_xs * scale) / full_step) % 1.0) - 0.5)
             phy = np.abs((((det_ys * scale) / full_step) % 1.0) - 0.5)
             full_center = 1.0 - float(np.mean(phx) + np.mean(phy))
-            # Check edge line strength too
             inner_x = np.mean([px[min(sw - 1, int(round(k * full_step)))] for k in range(1, 8)])
             inner_y = np.mean([py[min(sh - 1, int(round(k * full_step)))] for k in range(1, 8)])
-            full_score = 0.5 * (inner_x + inner_y) + 0.85 * full_center + 0.55 * full_chk
+            full_score = 0.45 * (inner_x + inner_y) + 0.55 * full_center + 1.45 * full_chk + 0.70
         if full_score > best_total:
             return (0.0, 0.0, float(w), float(h)), "full_square", float(full_score)
 
-    if best_total > 0.35 and best_checker >= 0.20:
+    if best_total > 0.35 and best_checker >= 0.25:
         return best_box, "opencv_grid", float(best_total)
 
     # Fallback: Infer board extent from detected pieces + median square size

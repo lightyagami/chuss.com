@@ -124,28 +124,29 @@ function lineStrength(profile: Float32Array): Float32Array {
   return pooled;
 }
 
-function bestAxisStart(
+function topAxisCandidates(
   pooled: Float32Array,
   step: number,
   detCenters: number[],
-  scale: number
-): [number, number] {
+  scale: number,
+  topK = 3
+): Array<[number, number]> {
   const n = pooled.length;
   const span = step * 8;
-  if (span >= n) return [0, -1];
-  const half = Math.floor(step / 2);
+  if (span > n) return [];
+  const half = Math.max(1, Math.floor(step / 2));
+  const numStarts = n - span + 1;
+  const scores = new Float64Array(numStarts);
 
-  let bestScore = -1e9;
-  let bestStart = 0;
-
-  for (let start = 0; start < n - span; start++) {
+  for (let start = 0; start < numStarts; start++) {
     let lineSum = 0;
     for (let k = 1; k < 8; k++) lineSum += pooled[start + k * step];
-    lineSum += 0.65 * (pooled[start] + pooled[start + span]);
+    const outerEnd = Math.min(n - 1, start + span);
+    lineSum += 0.65 * (pooled[start] + pooled[outerEnd]);
     const lineScore = lineSum / 8.3;
 
     let midSum = 0;
-    for (let k = 0; k < 8; k++) midSum += pooled[start + k * step + half];
+    for (let k = 0; k < 8; k++) midSum += pooled[Math.min(n - 1, start + k * step + half)];
     let score = lineScore - 0.35 * (midSum / 8);
 
     if (detCenters.length > 0) {
@@ -163,15 +164,22 @@ function bestAxisStart(
       }
       const fracInside = insideCnt / detCenters.length;
       const centering = 1 - 2 * (phaseSum / detCenters.length);
-      score += 0.85 * centering + 1.10 * fracInside;
+      score += 0.55 * centering + 0.65 * fracInside;
     }
 
-    if (score > bestScore) {
-      bestScore = score;
-      bestStart = start;
+    scores[start] = score;
+  }
+
+  const indices = Array.from({ length: numStarts }, (_, i) => i).sort((a, b) => scores[b] - scores[a]);
+  const picked: Array<[number, number]> = [];
+  const minSep = Math.max(4, Math.floor(step / 2));
+  for (const st of indices) {
+    if (picked.every(([prev]) => Math.abs(st - prev) >= minSep)) {
+      picked.push([st, scores[st]]);
+      if (picked.length >= topK) break;
     }
   }
-  return [bestStart, bestScore];
+  return picked;
 }
 
 function checkerboardScore(gray: Float32Array, sw: number, sh: number, x0: number, y0: number, step: number): number {
@@ -238,7 +246,9 @@ function detectBoardBox(
   h: number,
   detections: PieceDetection[]
 ): { box: [number, number, number, number]; method: BoardScanResult['gridMethod'] } {
-  const scale = Math.min(1, 240 / Math.max(w, h));
+  // Use up to 640px max dimension so even a 500px board on a 2560x1440 monitor
+  // retains ~16px/square for crisp Sobel grid lines and checkerboard sampling.
+  const scale = Math.min(1, 640 / Math.max(w, h));
   const sw = Math.max(16, Math.round(w * scale));
   const sh = Math.max(16, Math.round(h * scale));
 
@@ -274,26 +284,69 @@ function detectBoardBox(
     const detYs = gridDets.map((d) => d.y1 + (d.y2 - d.y1) * 0.56);
 
     const minDim = Math.min(sw, sh);
-    const minStep = Math.max(10, Math.floor(minDim * 0.045));
-    const maxStep = Math.max(minStep + 1, Math.floor(minDim * 0.125));
+    const minStep = Math.max(10, Math.floor(minDim * 0.032));
+    const maxStep = Math.max(minStep + 1, Math.floor(minDim / 8));
 
     let bestTotal = -1e9;
     let bestChecker = 0;
+    let bestStep = minStep;
+    let bestXY: [number, number] = [0, 0];
     let bestBox: [number, number, number, number] = [0, 0, w, h];
 
     for (let step = minStep; step <= maxStep; step++) {
       const span = step * 8;
-      if (span >= sw || span >= sh) continue;
-      const [x0, sx] = bestAxisStart(px, step, detXs, scale);
-      const [y0, sy] = bestAxisStart(py, step, detYs, scale);
-      if (sx < -1 || sy < -1) continue;
+      if (span > sw || span > sh) break;
 
-      for (const dx of [-step, 0, step]) {
-        const cx0 = x0 + dx;
+      const xCands = topAxisCandidates(px, step, detXs, scale, 3);
+      const yCands = topAxisCandidates(py, step, detYs, scale, 3);
+      const minSep = Math.max(4, Math.floor(step / 2));
+      if (detXs.length > 0) {
+        for (const [st, sc] of topAxisCandidates(px, step, [], scale, 2)) {
+          if (xCands.every(([p]) => Math.abs(st - p) >= minSep)) xCands.push([st, sc]);
+        }
+        for (const [st, sc] of topAxisCandidates(py, step, [], scale, 2)) {
+          if (yCands.every(([p]) => Math.abs(st - p) >= minSep)) yCands.push([st, sc]);
+        }
+      }
+
+      for (const [x0, sx] of xCands) {
+        for (const [y0, sy] of yCands) {
+          const chk = checkerboardScore(gray, sw, sh, x0, y0, step);
+          if (chk < 0.25) continue;
+          let inlierBonus = 0;
+          if (detXs.length > 0) {
+            let inCnt = 0;
+            for (let i = 0; i < detXs.length; i++) {
+              const rx = detXs[i] * scale - x0;
+              const ry = detYs[i] * scale - y0;
+              if (rx >= -4 && rx <= span + 4 && ry >= -4 && ry <= span + 4) inCnt++;
+            }
+            inlierBonus = 0.70 * (inCnt / detXs.length);
+          }
+          const total = 0.45 * (sx + sy) + 1.45 * chk + inlierBonus;
+          if (total > bestTotal) {
+            bestTotal = total;
+            bestChecker = chk;
+            bestStep = step;
+            bestXY = [x0, y0];
+            bestBox = [x0 / scale, y0 / scale, (x0 + span) / scale, (y0 + span) / scale];
+          }
+        }
+      }
+    }
+
+    // Local +/- 1-square refinement around the winning checkerboard candidate
+    if (bestTotal > -1e8) {
+      const span = bestStep * 8;
+      const [rx0, ry0] = bestXY;
+      for (const dx of [-bestStep, 0, bestStep]) {
+        const cx0 = rx0 + dx;
         if (cx0 < 0 || cx0 + span > sw) continue;
-        for (const dy of [-step, 0, step]) {
-          const cy0 = y0 + dy;
-          if (cy0 < 0 || cy0 + span > sh) continue;
+        for (const dy of [-bestStep, 0, bestStep]) {
+          const cy0 = ry0 + dy;
+          if (cy0 < 0 || cy0 + span > sh || (dx === 0 && dy === 0)) continue;
+          const chk = checkerboardScore(gray, sw, sh, cx0, cy0, bestStep);
+          if (chk < 0.30) continue;
           let inlierBonus = 0;
           if (detXs.length > 0) {
             let inCnt = 0;
@@ -302,13 +355,15 @@ function detectBoardBox(
               const ry = detYs[i] * scale - cy0;
               if (rx >= -4 && rx <= span + 4 && ry >= -4 && ry <= span + 4) inCnt++;
             }
-            const inFrac = inCnt / detXs.length;
-            if (inFrac < 0.70) continue;
-            inlierBonus = 0.90 * inFrac;
+            inlierBonus = 0.70 * (inCnt / detXs.length);
           }
-          const chk = checkerboardScore(gray, sw, sh, cx0, cy0, step);
-          const shiftPen = dx === 0 && dy === 0 ? 0 : 0.02;
-          const total = 0.5 * (sx + sy) + 1.15 * chk + inlierBonus - shiftPen;
+          let sx = 0;
+          let sy = 0;
+          for (let k = 1; k < 8; k++) {
+            sx += px[cx0 + k * bestStep];
+            sy += py[cy0 + k * bestStep];
+          }
+          const total = 0.45 * ((sx + sy) / 7) + 1.45 * chk + inlierBonus - 0.01;
           if (total > bestTotal) {
             bestTotal = total;
             bestChecker = chk;
@@ -322,7 +377,7 @@ function detectBoardBox(
     if (Math.max(w, h) / Math.max(1, Math.min(w, h)) <= 1.05) {
       const fullStep = Math.min(sw, sh) / 8;
       const fullChk = checkerboardScore(gray, sw, sh, 0, 0, Math.floor(fullStep));
-      let fullScore = 0.55 * fullChk;
+      let fullScore = 1.45 * fullChk;
       if (detXs.length > 0) {
         const phx = detXs.map((v) => Math.abs((((v * scale) / fullStep) % 1 + 1) % 1 - 0.5));
         const phy = detYs.map((v) => Math.abs((((v * scale) / fullStep) % 1 + 1) % 1 - 0.5));
@@ -334,14 +389,14 @@ function detectBoardBox(
           ix += px[Math.min(sw - 1, Math.round(k * fullStep))];
           iy += py[Math.min(sh - 1, Math.round(k * fullStep))];
         }
-        fullScore = 0.5 * ((ix + iy) / 7) + 0.85 * fullCenter + 0.55 * fullChk;
+        fullScore = 0.45 * ((ix + iy) / 7) + 0.55 * fullCenter + 1.45 * fullChk + 0.70;
       }
       if (fullScore > bestTotal) {
         return { box: [0, 0, w, h], method: 'full_square' };
       }
     }
 
-    if (bestTotal > 0.35 && bestChecker >= 0.20) {
+    if (bestTotal > 0.35 && bestChecker >= 0.25) {
       return { box: bestBox, method: 'grid' };
     }
   }
@@ -459,6 +514,34 @@ export function validateFenPosition(fen: string): { valid: boolean; error: strin
   if (wk !== 1) return { valid: false, error: `Illegal position: expected 1 White King, found ${wk}.` };
   if (bk !== 1) return { valid: false, error: `Illegal position: expected 1 Black King, found ${bk}.` };
 
+  // Expand placement into 8x8 grid and verify castling rights match kings/rooks on home squares
+  const expanded: (string | null)[][] = ranks.map((rk) => {
+    const row: (string | null)[] = [];
+    for (const ch of rk) {
+      if (ch >= '1' && ch <= '8') {
+        for (let i = 0; i < Number(ch); i++) row.push(null);
+      } else {
+        row.push(ch);
+      }
+    }
+    return row;
+  });
+  const castlingField = parts[2] || '-';
+  if (castlingField !== '-') {
+    const allowed = inferCastlingRights(expanded);
+    for (const flag of castlingField) {
+      if (!'KQkq'.includes(flag)) {
+        return { valid: false, error: `Invalid castling flag "${flag}".` };
+      }
+      if (!allowed.includes(flag)) {
+        return {
+          valid: false,
+          error: `Illegal castling right "${flag}": king or rook is not on its home square.`,
+        };
+      }
+    }
+  }
+
   try {
     new Chess(trimmed);
   } catch (err: any) {
@@ -492,7 +575,14 @@ export function rebuildBoardFromDetections(
   flippedOverride?: boolean | null,
   sideToMove: 'w' | 'b' = 'w',
   castlingOverride?: string | null
-): { fen: string; placement: string; castling: string; flipped: boolean; warnings: string[] } {
+): {
+  fen: string;
+  placement: string;
+  castling: string;
+  plausibleCastling: string;
+  flipped: boolean;
+  warnings: string[];
+} {
   const [bx0, by0, bx1, by1] = boardBox;
   const sqW = Math.max(1e-6, (bx1 - bx0) / 8);
   const sqH = Math.max(1e-6, (by1 - by0) / 8);
@@ -526,9 +616,12 @@ export function rebuildBoardFromDetections(
   }
 
   const placement = gridToPlacement(grid);
-  const castling = castlingOverride !== undefined && castlingOverride !== null
-    ? (castlingOverride || '-')
-    : inferCastlingRights(grid);
+  const plausibleCastling = inferCastlingRights(grid);
+  // Mask any manual override against physically plausible castling rights on the board
+  const castling =
+    castlingOverride !== undefined && castlingOverride !== null
+      ? ([...castlingOverride].filter((f) => plausibleCastling.includes(f)).join('') || '-')
+      : plausibleCastling;
   const fen = `${placement} ${sideToMove} ${castling} - 0 1`;
 
   const warnings: string[] = [];
@@ -540,6 +633,7 @@ export function rebuildBoardFromDetections(
   return {
     placement,
     castling,
+    plausibleCastling,
     fen,
     flipped,
     warnings,
