@@ -22,3 +22,14 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Chess Vision (YOLO pipeline)
+vision/.venv/
+vision/dataset/
+vision/runs/
+vision/assets/
+vision/*.pt
+vision/*.onnx
+vision/__pycache__/
+vision/**/__pycache__/
+vision/eval_outputs/

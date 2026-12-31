@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Chess } from 'chess.js';
-import { X, Upload, Zap, AlertCircle, Search, Loader2, FileText, Bookmark, Check } from 'lucide-react';
+import { X, Upload, Zap, AlertCircle, Search, Loader2, FileText, Bookmark, Check, Camera } from 'lucide-react';
 import { 
   DEFAULT_PGN, 
   DEMONEXE2_VS_100LOSESTREAK_PGN,
@@ -10,6 +10,7 @@ import {
   SCHOLARS_MATE_PGN 
 } from '../data/samplePgn';
 import { fetchLatestGameByUsername } from '../services/chessComService';
+import { ScanBoardTab } from './ScanBoardTab';
 
 interface Props {
   isOpen: boolean;
@@ -18,7 +19,7 @@ interface Props {
   currentPgn: string;
 }
 
-type TabType = 'username' | 'paste' | 'presets';
+type TabType = 'username' | 'paste' | 'presets' | 'scan';
 
 export const PgnModal: React.FC<Props> = ({
   isOpen,
@@ -165,6 +166,22 @@ export const PgnModal: React.FC<Props> = ({
             <Bookmark size={14} />
             <span>Sample Games</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('scan');
+              setError(null);
+            }}
+            className={`flex items-center gap-1.5 py-3 px-3 text-xs font-semibold border-b-2 transition -mb-[1px] ${
+              activeTab === 'scan'
+                ? 'border-slate-900 dark:border-sky-400 text-slate-900 dark:text-sky-400'
+                : 'border-transparent text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Camera size={14} />
+            <span>Scan Screenshot</span>
+          </button>
         </div>
         <div className="p-5 flex flex-col gap-4 overflow-y-auto flex-1">
           {error && (
@@ -288,6 +305,9 @@ export const PgnModal: React.FC<Props> = ({
               </div>
             </div>
           )}
+          {activeTab === 'scan' && (
+            <ScanBoardTab depth={depth} onError={setError} />
+          )}
         </div>
         <form onSubmit={handleSubmit} className="border-t border-slate-200 dark:border-zinc-800 p-4 bg-slate-50 dark:bg-zinc-950/80 flex flex-col gap-3">
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5">
@@ -336,7 +356,8 @@ export const PgnModal: React.FC<Props> = ({
             </button>
             <button
               type="submit"
-              className="px-5 py-2 text-xs font-semibold rounded-md bg-slate-900 dark:bg-sky-500 hover:bg-slate-800 dark:hover:bg-sky-400 text-white dark:text-slate-950 transition flex items-center gap-1.5 shadow-sm"
+              disabled={activeTab === 'scan'}
+              className="px-5 py-2 text-xs font-semibold rounded-md bg-slate-900 dark:bg-sky-500 hover:bg-slate-800 dark:hover:bg-sky-400 disabled:opacity-40 disabled:cursor-not-allowed text-white dark:text-slate-950 transition flex items-center gap-1.5 shadow-sm"
             >
               <Zap size={14} className="fill-current" />
               Start Full Analysis

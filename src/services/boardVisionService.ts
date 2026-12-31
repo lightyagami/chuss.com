@@ -1,0 +1,568 @@
+import * as ort from 'onnxruntime-web';
+
+export interface PieceDetection {
+  clsId: number;
+  code: string;
+  fenChar: string;
+  conf: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface BoardScanResult {
+  fen: string;
+  placement: string;
+  boardBox: [number, number, number, number];
+  gridMethod: 'grid' | 'full_square' | 'piece_cluster' | 'center_square';
+  flipped: boolean;
+  detections: PieceDetection[];
+  warnings: string[];
+  inferenceMs: number;
+  imageWidth: number;
+  imageHeight: number;
+}
+
+interface ModelMeta {
+  model: string;
+  imgsz: number;
+  classes: string[];
+}
+
+const DEFAULT_CLASSES = [
+  'wP', 'wN', 'wB', 'wR', 'wQ', 'wK',
+  'bP', 'bN', 'bB', 'bR', 'bQ', 'bK',
+];
+
+const CODE_TO_FEN: Record<string, string> = {
+  wP: 'P', wN: 'N', wB: 'B', wR: 'R', wQ: 'Q', wK: 'K',
+  bP: 'p', bN: 'n', bB: 'b', bR: 'r', bQ: 'q', bK: 'k',
+};
+
+let sessionPromise: Promise<{ session: ort.InferenceSession; meta: ModelMeta }> | null = null;
+
+async function getSession(): Promise<{ session: ort.InferenceSession; meta: ModelMeta }> {
+  if (!sessionPromise) {
+    sessionPromise = (async () => {
+      let meta: ModelMeta = { model: 'chess_yolo.onnx', imgsz: 416, classes: DEFAULT_CLASSES };
+      try {
+        const res = await fetch('/models/chess_yolo_meta.json');
+        if (res.ok) {
+          meta = (await res.json()) as ModelMeta;
+        }
+      } catch {
+        // Use defaults
+      }
+      ort.env.wasm.numThreads = 1;
+      ort.env.wasm.simd = true;
+      const session = await ort.InferenceSession.create(`/models/${meta.model}`, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+      });
+      return { session, meta };
+    })().catch((err) => {
+      sessionPromise = null;
+      throw err;
+    });
+  }
+  return sessionPromise;
+}
+
+function iou(a: PieceDetection, b: PieceDetection): number {
+  const ix1 = Math.max(a.x1, b.x1);
+  const iy1 = Math.max(a.y1, b.y1);
+  const ix2 = Math.min(a.x2, b.x2);
+  const iy2 = Math.min(a.y2, b.y2);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const inter = iw * ih;
+  if (inter <= 0) return 0;
+  const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
+  const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
+  return inter / Math.max(1e-6, areaA + areaB - inter);
+}
+
+function nms(boxes: PieceDetection[], iouThresh = 0.5): PieceDetection[] {
+  const sorted = [...boxes].sort((a, b) => b.conf - a.conf);
+  const kept: PieceDetection[] = [];
+  for (const cand of sorted) {
+    if (kept.every((k) => iou(k, cand) < iouThresh)) {
+      kept.push(cand);
+    }
+  }
+  return kept;
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+function lineStrength(profile: Float32Array): Float32Array {
+  const n = profile.length;
+  const sorted = Array.from(profile).sort((a, b) => a - b);
+  const p50 = sorted[Math.floor(n * 0.5)] ?? 0;
+  const p = new Float32Array(n);
+  let mx = 0;
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(0, profile[i] - p50);
+    p[i] = v;
+    if (v > mx) mx = v;
+  }
+  if (mx <= 1e-6) return new Float32Array(n);
+  for (let i = 0; i < n; i++) p[i] /= mx;
+  const pooled = new Float32Array(n);
+  pooled[0] = p[0];
+  pooled[n - 1] = p[n - 1];
+  for (let i = 1; i < n - 1; i++) pooled[i] = Math.max(p[i - 1], p[i], p[i + 1]);
+  return pooled;
+}
+
+function bestAxisStart(
+  pooled: Float32Array,
+  step: number,
+  detCenters: number[],
+  scale: number
+): [number, number] {
+  const n = pooled.length;
+  const span = step * 8;
+  if (span >= n) return [0, -1];
+  const half = Math.floor(step / 2);
+
+  let bestScore = -1e9;
+  let bestStart = 0;
+
+  for (let start = 0; start < n - span; start++) {
+    let lineSum = 0;
+    for (let k = 1; k < 8; k++) lineSum += pooled[start + k * step];
+    lineSum += 0.65 * (pooled[start] + pooled[start + span]);
+    const lineScore = lineSum / 8.3;
+
+    let midSum = 0;
+    for (let k = 0; k < 8; k++) midSum += pooled[start + k * step + half];
+    let score = lineScore - 0.35 * (midSum / 8);
+
+    if (detCenters.length > 0) {
+      let insideCnt = 0;
+      let phaseSum = 0;
+      for (const c of detCenters) {
+        const rel = c * scale - start;
+        if (rel >= 0 && rel <= span) {
+          insideCnt++;
+          const frac = ((rel / step) % 1 + 1) % 1;
+          phaseSum += Math.abs(frac - 0.5);
+        } else {
+          phaseSum += 0.5;
+        }
+      }
+      const fracInside = insideCnt / detCenters.length;
+      const centering = 1 - 2 * (phaseSum / detCenters.length);
+      score += 0.85 * centering + 1.10 * fracInside;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestStart = start;
+    }
+  }
+  return [bestStart, bestScore];
+}
+
+function checkerboardScore(gray: Float32Array, sw: number, sh: number, x0: number, y0: number, step: number): number {
+  if (x0 < 0 || y0 < 0 || x0 + 8 * step > sw || y0 + 8 * step > sh || step < 6) return 0;
+  const m = Math.max(1, Math.floor(step / 4));
+  const grid: number[][] = Array.from({ length: 8 }, () => Array(8).fill(0));
+  const evens: number[] = [];
+  const odds: number[] = [];
+
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const sy0 = y0 + r * step + m;
+      const sy1 = y0 + (r + 1) * step - m;
+      const sx0 = x0 + c * step + m;
+      const sx1 = x0 + (c + 1) * step - m;
+      const vals: number[] = [];
+      for (let y = sy0; y < sy1; y++) {
+        for (let x = sx0; x < sx1; x++) vals.push(gray[y * sw + x]);
+      }
+      const med = median(vals);
+      grid[r][c] = med;
+      if ((r + c) % 2 === 0) evens.push(med);
+      else odds.push(med);
+    }
+  }
+
+  const medEven = median(evens);
+  const medOdd = median(odds);
+  const globalDiff = Math.abs(medEven - medOdd);
+  const sign = medEven >= medOdd ? 1 : -1;
+
+  const rowDiffs: number[] = [];
+  const colDiffs: number[] = [];
+  for (let i = 0; i < 8; i++) {
+    const re: number[] = [];
+    const ro: number[] = [];
+    const ce: number[] = [];
+    const co: number[] = [];
+    for (let j = 0; j < 8; j++) {
+      if ((i + j) % 2 === 0) {
+        re.push(grid[i][j]);
+        ce.push(grid[j][i]);
+      } else {
+        ro.push(grid[i][j]);
+        co.push(grid[j][i]);
+      }
+    }
+    rowDiffs.push(sign * (median(re) - median(ro)));
+    colDiffs.push(sign * (median(ce) - median(co)));
+  }
+
+  const minEdge = Math.min(rowDiffs[0], rowDiffs[7], colDiffs[0], colDiffs[7]);
+  const minAll = Math.min(...rowDiffs, ...colDiffs);
+  return (
+    0.35 * Math.min(1, Math.max(0, globalDiff) / 40) +
+    0.45 * Math.min(1, Math.max(-1, minEdge) / 25) +
+    0.20 * Math.min(1, Math.max(-1, minAll) / 20)
+  );
+}
+
+function detectBoardBox(
+  img: HTMLImageElement,
+  detections: PieceDetection[]
+): { box: [number, number, number, number]; method: BoardScanResult['gridMethod'] } {
+  const w = img.naturalWidth;
+  const h = img.naturalHeight;
+  const scale = Math.min(1, 240 / Math.max(w, h));
+  const sw = Math.max(16, Math.round(w * scale));
+  const sh = Math.max(16, Math.round(h * scale));
+
+  const c = document.createElement('canvas');
+  c.width = sw;
+  c.height = sh;
+  const ctx = c.getContext('2d');
+  if (ctx) {
+    ctx.drawImage(img, 0, 0, sw, sh);
+    const data = ctx.getImageData(0, 0, sw, sh).data;
+    const gray = new Float32Array(sw * sh);
+    for (let i = 0; i < sw * sh; i++) {
+      gray[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+    }
+
+    const gxProj = new Float32Array(sw);
+    const gyProj = new Float32Array(sh);
+    for (let y = 1; y < sh - 1; y++) {
+      for (let x = 1; x < sw - 1; x++) {
+        const idx = y * sw + x;
+        gxProj[x] += Math.abs(gray[idx + 1] - gray[idx - 1]);
+        gyProj[y] += Math.abs(gray[idx + sw] - gray[idx - sw]);
+      }
+    }
+    for (let x = 0; x < sw; x++) gxProj[x] /= sh;
+    for (let y = 0; y < sh; y++) gyProj[y] /= sw;
+
+    const px = lineStrength(gxProj);
+    const py = lineStrength(gyProj);
+    const hiDets = detections.filter((d) => d.conf >= 0.60);
+    const gridDets = hiDets.length >= 4 ? hiDets : detections;
+    const detXs = gridDets.map((d) => (d.x1 + d.x2) / 2);
+    const detYs = gridDets.map((d) => d.y1 + (d.y2 - d.y1) * 0.56);
+
+    const minDim = Math.min(sw, sh);
+    const minStep = Math.max(10, Math.floor(minDim * 0.045));
+    const maxStep = Math.max(minStep + 1, Math.floor(minDim * 0.125));
+
+    let bestTotal = -1e9;
+    let bestChecker = 0;
+    let bestBox: [number, number, number, number] = [0, 0, w, h];
+
+    for (let step = minStep; step <= maxStep; step++) {
+      const span = step * 8;
+      if (span >= sw || span >= sh) continue;
+      const [x0, sx] = bestAxisStart(px, step, detXs, scale);
+      const [y0, sy] = bestAxisStart(py, step, detYs, scale);
+      if (sx < -1 || sy < -1) continue;
+
+      for (const dx of [-step, 0, step]) {
+        const cx0 = x0 + dx;
+        if (cx0 < 0 || cx0 + span > sw) continue;
+        for (const dy of [-step, 0, step]) {
+          const cy0 = y0 + dy;
+          if (cy0 < 0 || cy0 + span > sh) continue;
+          let inlierBonus = 0;
+          if (detXs.length > 0) {
+            let inCnt = 0;
+            for (let i = 0; i < detXs.length; i++) {
+              const rx = detXs[i] * scale - cx0;
+              const ry = detYs[i] * scale - cy0;
+              if (rx >= -4 && rx <= span + 4 && ry >= -4 && ry <= span + 4) inCnt++;
+            }
+            const inFrac = inCnt / detXs.length;
+            if (inFrac < 0.70) continue;
+            inlierBonus = 0.90 * inFrac;
+          }
+          const chk = checkerboardScore(gray, sw, sh, cx0, cy0, step);
+          const shiftPen = dx === 0 && dy === 0 ? 0 : 0.02;
+          const total = 0.5 * (sx + sy) + 1.15 * chk + inlierBonus - shiftPen;
+          if (total > bestTotal) {
+            bestTotal = total;
+            bestChecker = chk;
+            bestBox = [cx0 / scale, cy0 / scale, (cx0 + span) / scale, (cy0 + span) / scale];
+          }
+        }
+      }
+    }
+
+    // Also score exact full-square candidate for tightly cropped boards
+    if (Math.max(w, h) / Math.max(1, Math.min(w, h)) <= 1.05) {
+      const fullStep = Math.min(sw, sh) / 8;
+      const fullChk = checkerboardScore(gray, sw, sh, 0, 0, Math.floor(fullStep));
+      let fullScore = 0.55 * fullChk;
+      if (detXs.length > 0) {
+        const phx = detXs.map((v) => Math.abs((((v * scale) / fullStep) % 1 + 1) % 1 - 0.5));
+        const phy = detYs.map((v) => Math.abs((((v * scale) / fullStep) % 1 + 1) % 1 - 0.5));
+        const fullCenter =
+          1 - (phx.reduce((a, b) => a + b, 0) / phx.length + phy.reduce((a, b) => a + b, 0) / phy.length);
+        let ix = 0;
+        let iy = 0;
+        for (let k = 1; k < 8; k++) {
+          ix += px[Math.min(sw - 1, Math.round(k * fullStep))];
+          iy += py[Math.min(sh - 1, Math.round(k * fullStep))];
+        }
+        fullScore = 0.5 * ((ix + iy) / 7) + 0.85 * fullCenter + 0.55 * fullChk;
+      }
+      if (fullScore > bestTotal) {
+        return { box: [0, 0, w, h], method: 'full_square' };
+      }
+    }
+
+    if (bestTotal > 0.35 && bestChecker >= 0.20) {
+      return { box: bestBox, method: 'grid' };
+    }
+  }
+
+  if (detections.length >= 2) {
+    const sizes = detections.map((d) => Math.max(d.x2 - d.x1, d.y2 - d.y1)).sort((a, b) => a - b);
+    const medSize = sizes[Math.floor(sizes.length / 2)];
+    const estSq = Math.max(16, medSize / 0.82);
+    const cxs = detections.map((d) => (d.x1 + d.x2) / 2);
+    const cys = detections.map((d) => (d.y1 + d.y2) / 2);
+    const minCx = Math.min(...cxs);
+    const maxCx = Math.max(...cxs);
+    const minCy = Math.min(...cys);
+    const maxCy = Math.max(...cys);
+    const boardSize = Math.max(estSq * 8, maxCx - minCx + estSq, maxCy - minCy + estSq);
+    const cx = (minCx + maxCx) / 2;
+    const cy = (minCy + maxCy) / 2;
+    const bx0 = Math.max(0, cx - boardSize / 2);
+    const by0 = Math.max(0, cy - boardSize / 2);
+    return {
+      box: [bx0, by0, Math.min(w, bx0 + boardSize), Math.min(h, by0 + boardSize)],
+      method: 'piece_cluster',
+    };
+  }
+
+  const side = Math.min(w, h);
+  const bx0 = (w - side) / 2;
+  const by0 = (h - side) / 2;
+  return { box: [bx0, by0, bx0 + side, by0 + side], method: 'center_square' };
+}
+
+function autoDetectFlipped(grid: (string | null)[][]): boolean {
+  const whiteRows: number[] = [];
+  const blackRows: number[] = [];
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const ch = grid[r][c];
+      if (!ch) continue;
+      if (ch === ch.toUpperCase()) whiteRows.push(r);
+      else blackRows.push(r);
+    }
+  }
+  if (!whiteRows.length || !blackRows.length) return false;
+  const avgW = whiteRows.reduce((a, b) => a + b, 0) / whiteRows.length;
+  const avgB = blackRows.reduce((a, b) => a + b, 0) / blackRows.length;
+  return avgW < avgB;
+}
+
+export function gridToPlacement(grid: (string | null)[][]): string {
+  return grid
+    .map((row) => {
+      let empty = 0;
+      let s = '';
+      for (const cell of row) {
+        if (!cell) {
+          empty++;
+        } else {
+          if (empty > 0) {
+            s += empty;
+            empty = 0;
+          }
+          s += cell;
+        }
+      }
+      if (empty > 0) s += empty;
+      return s;
+    })
+    .join('/');
+}
+
+export function rebuildBoardFromDetections(
+  detections: PieceDetection[],
+  boardBox: [number, number, number, number],
+  flippedOverride?: boolean | null,
+  sideToMove: 'w' | 'b' = 'w'
+): { fen: string; placement: string; flipped: boolean; warnings: string[] } {
+  const [bx0, by0, bx1, by1] = boardBox;
+  const sqW = Math.max(1e-6, (bx1 - bx0) / 8);
+  const sqH = Math.max(1e-6, (by1 - by0) / 8);
+
+  let grid: (string | null)[][] = Array.from({ length: 8 }, () => Array(8).fill(null));
+  const sorted = [...detections].sort((a, b) => b.conf - a.conf);
+  for (const d of sorted) {
+    const ix0 = Math.max(d.x1, bx0);
+    const iy0 = Math.max(d.y1, by0);
+    const ix1 = Math.min(d.x2, bx1);
+    const iy1 = Math.min(d.y2, by1);
+    const inter = Math.max(0, ix1 - ix0) * Math.max(0, iy1 - iy0);
+    const area = Math.max(1e-6, (d.x2 - d.x1) * (d.y2 - d.y1));
+    if (inter / area < 0.35) continue;
+
+    const px = (d.x1 + d.x2) / 2;
+    const py = d.y1 + (d.y2 - d.y1) * 0.56;
+    const col = Math.floor((px - bx0) / sqW);
+    const row = Math.floor((py - by0) / sqH);
+    if (row >= 0 && row < 8 && col >= 0 && col < 8 && !grid[row][col]) {
+      grid[row][col] = d.fenChar;
+    }
+  }
+
+  const flipped = flippedOverride !== undefined && flippedOverride !== null
+    ? flippedOverride
+    : autoDetectFlipped(grid);
+
+  if (flipped) {
+    grid = grid.reverse().map((row) => [...row].reverse());
+  }
+
+  const placement = gridToPlacement(grid);
+  const flat = grid.flat().filter((c): c is string => Boolean(c));
+  const warnings: string[] = [];
+  const wk = flat.filter((c) => c === 'K').length;
+  const bk = flat.filter((c) => c === 'k').length;
+  if (wk !== 1) warnings.push(`Expected 1 white king (K), found ${wk}.`);
+  if (bk !== 1) warnings.push(`Expected 1 black king (k), found ${bk}.`);
+
+  return {
+    placement,
+    fen: `${placement} ${sideToMove} - - 0 1`,
+    flipped,
+    warnings,
+  };
+}
+
+export async function scanChessScreenshot(
+  image: HTMLImageElement,
+  options?: { confThresh?: number; sideToMove?: 'w' | 'b'; flipped?: boolean | null }
+): Promise<BoardScanResult> {
+  const confThresh = options?.confThresh ?? 0.25;
+  const sideToMove = options?.sideToMove ?? 'w';
+  const { session, meta } = await getSession();
+  const imgsz = meta.imgsz;
+  const classes = meta.classes.length > 0 ? meta.classes : DEFAULT_CLASSES;
+
+  const origW = image.naturalWidth;
+  const origH = image.naturalHeight;
+  const ratio = Math.min(imgsz / origW, imgsz / origH);
+  const newW = Math.round(origW * ratio);
+  const newH = Math.round(origH * ratio);
+  const padX = (imgsz - newW) / 2;
+  const padY = (imgsz - newH) / 2;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = imgsz;
+  canvas.height = imgsz;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Could not initialize canvas for YOLO preprocessing.');
+
+  ctx.fillStyle = 'rgb(114, 114, 114)';
+  ctx.fillRect(0, 0, imgsz, imgsz);
+  ctx.drawImage(image, padX, padY, newW, newH);
+
+  const imgData = ctx.getImageData(0, 0, imgsz, imgsz).data;
+  const area = imgsz * imgsz;
+  const floatData = new Float32Array(3 * area);
+  for (let i = 0; i < area; i++) {
+    floatData[i] = imgData[i * 4] / 255;
+    floatData[area + i] = imgData[i * 4 + 1] / 255;
+    floatData[2 * area + i] = imgData[i * 4 + 2] / 255;
+  }
+
+  const inputName = session.inputNames[0];
+  const tensor = new ort.Tensor('float32', floatData, [1, 3, imgsz, imgsz]);
+  const t0 = performance.now();
+  const outputs = await session.run({ [inputName]: tensor });
+  const inferenceMs = Math.round(performance.now() - t0);
+
+  const outTensor = outputs[session.outputNames[0]];
+  const dims = outTensor.dims; // [1, 4 + numClasses, numAnchors]
+  const out = outTensor.data as Float32Array;
+  const numChannels = dims[1];
+  const numAnchors = dims[2];
+  const numClasses = numChannels - 4;
+
+  const rawBoxes: PieceDetection[] = [];
+  for (let i = 0; i < numAnchors; i++) {
+    let bestCls = 0;
+    let bestConf = 0;
+    for (let c = 0; c < numClasses; c++) {
+      const score = out[(4 + c) * numAnchors + i];
+      if (score > bestConf) {
+        bestConf = score;
+        bestCls = c;
+      }
+    }
+    if (bestConf < confThresh) continue;
+
+    const cx = out[i];
+    const cy = out[numAnchors + i];
+    const bw = out[2 * numAnchors + i];
+    const bh = out[3 * numAnchors + i];
+
+    const x1 = Math.max(0, (cx - bw / 2 - padX) / ratio);
+    const y1 = Math.max(0, (cy - bh / 2 - padY) / ratio);
+    const x2 = Math.min(origW, (cx + bw / 2 - padX) / ratio);
+    const y2 = Math.min(origH, (cy + bh / 2 - padY) / ratio);
+
+    const code = classes[bestCls] ?? DEFAULT_CLASSES[bestCls] ?? 'wP';
+    rawBoxes.push({
+      clsId: bestCls,
+      code,
+      fenChar: CODE_TO_FEN[code] ?? 'P',
+      conf: bestConf,
+      x1,
+      y1,
+      x2,
+      y2,
+    });
+  }
+
+  const detections = nms(rawBoxes, 0.5);
+  const { box: boardBox, method: gridMethod } = detectBoardBox(image, detections);
+  const rebuilt = rebuildBoardFromDetections(detections, boardBox, options?.flipped, sideToMove);
+
+  return {
+    fen: rebuilt.fen,
+    placement: rebuilt.placement,
+    boardBox,
+    gridMethod,
+    flipped: rebuilt.flipped,
+    detections,
+    warnings: rebuilt.warnings,
+    inferenceMs,
+    imageWidth: origW,
+    imageHeight: origH,
+  };
+}

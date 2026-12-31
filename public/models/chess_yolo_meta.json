@@ -1,0 +1,19 @@
+{
+  "model": "chess_yolo.onnx",
+  "imgsz": 416,
+  "classes": [
+    "wP",
+    "wN",
+    "wB",
+    "wR",
+    "wQ",
+    "wK",
+    "bP",
+    "bN",
+    "bB",
+    "bR",
+    "bQ",
+    "bK"
+  ],
+  "format": "yolov8/yolo11-onnx-cxcywh"
+}
