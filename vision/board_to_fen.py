@@ -328,6 +328,22 @@ def _auto_detect_flipped(grid: list[list[str | None]]) -> bool:
     return (sum(white_rows) / len(white_rows)) < (sum(black_rows) / len(black_rows))
 
 
+def infer_castling_rights(grid: list[list[str | None]]) -> str:
+    """Infer plausible castling rights from kings and rooks sitting on home squares."""
+    rights: list[str] = []
+    if grid[7][4] == "K":
+        if grid[7][7] == "R":
+            rights.append("K")
+        if grid[7][0] == "R":
+            rights.append("Q")
+    if grid[0][4] == "k":
+        if grid[0][7] == "r":
+            rights.append("k")
+        if grid[0][0] == "r":
+            rights.append("q")
+    return "".join(rights) or "-"
+
+
 def detections_to_board(
     image_bgr: np.ndarray,
     detections: Sequence[Detection],
@@ -335,6 +351,7 @@ def detections_to_board(
     flipped: bool | None = None,
     conf_thresh: float = 0.25,
     side_to_move: str = "w",
+    castling: str | None = None,
 ) -> BoardResult:
     """Map YOLO piece detections onto an 8x8 grid and produce a FEN string."""
     filtered = [d for d in detections if d.conf >= conf_thresh]
@@ -380,7 +397,8 @@ def detections_to_board(
         confs = [list(reversed(r)) for r in reversed(confs)]
 
     placement = grid_to_placement(grid)
-    fen = f"{placement} {side_to_move} - - 0 1"
+    castling_str = infer_castling_rights(grid) if castling is None else (castling or "-")
+    fen = f"{placement} {side_to_move} {castling_str} - 0 1"
 
     warnings: list[str] = []
     flat = [c for r in grid for c in r if c is not None]
@@ -388,6 +406,8 @@ def detections_to_board(
         warnings.append(f"Expected 1 white king (K), found {flat.count('K')}.")
     if flat.count("k") != 1:
         warnings.append(f"Expected 1 black king (k), found {flat.count('k')}.")
+    if any(ch in ("P", "p") for ch in (grid[0] + grid[7]) if ch is not None):
+        warnings.append("Pawn detected on rank 1 or 8.")
 
     return BoardResult(
         placement=placement,
@@ -401,6 +421,86 @@ def detections_to_board(
         flipped=is_flipped,
         warnings=warnings,
     )
+
+
+def detect_board_two_pass(
+    image_bgr: np.ndarray,
+    detect_fn,
+    flipped: bool | None = None,
+    conf_thresh: float = 0.25,
+    side_to_move: str = "w",
+    two_pass: bool = True,
+    crop_trigger_ratio: float = 0.78,
+) -> BoardResult:
+    """Run 1-pass or 2-pass (detect -> localize board -> crop -> re-detect) FEN extraction.
+
+    When a screenshot has wide monitor margins or surrounding browser UI, letterboxing
+    the full frame to 416px shrinks chess pieces and hurts recall. Running a second
+    YOLO pass on the tightly cropped board restores full 416px resolution on the 8x8 grid.
+    """
+    h, w = image_bgr.shape[:2]
+    dets1: list[Detection] = detect_fn(image_bgr)
+    filtered1 = [d for d in dets1 if d.conf >= conf_thresh]
+    bbox1, method1, score1 = detect_board_box(image_bgr, filtered1)
+
+    bx0, by0, bx1, by1 = bbox1
+    bw = bx1 - bx0
+    bh = by1 - by0
+    coverage = min(bw / max(1, w), bh / max(1, h))
+
+    if two_pass and bw >= 64 and bh >= 64 and coverage < crop_trigger_ratio:
+        pad_x = bw * 0.03
+        pad_y = bh * 0.03
+        cx0 = max(0, int(round(bx0 - pad_x)))
+        cy0 = max(0, int(round(by0 - pad_y)))
+        cx1 = min(w, int(round(bx1 + pad_x)))
+        cy1 = min(h, int(round(by1 + pad_y)))
+        crop = image_bgr[cy0:cy1, cx0:cx1]
+        if crop.size > 0 and crop.shape[0] >= 64 and crop.shape[1] >= 64:
+            dets2_crop: list[Detection] = detect_fn(crop)
+            dets2_full = [
+                Detection(
+                    cls_id=d.cls_id,
+                    conf=d.conf,
+                    x1=d.x1 + cx0,
+                    y1=d.y1 + cy0,
+                    x2=d.x2 + cx0,
+                    y2=d.y2 + cy0,
+                )
+                for d in dets2_crop
+            ]
+            # Refine board box on the high-res crop using Pass-2 detections
+            filtered2_crop = [d for d in dets2_crop if d.conf >= conf_thresh]
+            cbbox, cmethod, cscore = detect_board_box(crop, filtered2_crop)
+            refined_box = (
+                cbbox[0] + cx0,
+                cbbox[1] + cy0,
+                cbbox[2] + cx0,
+                cbbox[3] + cy0,
+            )
+            res = detections_to_board(
+                image_bgr,
+                dets2_full,
+                board_box=refined_box,
+                flipped=flipped,
+                conf_thresh=conf_thresh,
+                side_to_move=side_to_move,
+            )
+            res.grid_method = f"{cmethod}+2pass"
+            res.grid_score = cscore
+            return res
+
+    res = detections_to_board(
+        image_bgr,
+        dets1,
+        board_box=bbox1,
+        flipped=flipped,
+        conf_thresh=conf_thresh,
+        side_to_move=side_to_move,
+    )
+    res.grid_method = method1
+    res.grid_score = score1
+    return res
 
 
 def square_accuracy(pred_placement: str, gt_placement: str) -> tuple[int, int]:

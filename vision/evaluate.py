@@ -19,7 +19,7 @@ from pathlib import Path
 import cv2
 from ultralytics import YOLO
 
-from board_to_fen import Detection, detections_to_board, draw_debug_overlay, square_accuracy
+from board_to_fen import Detection, detect_board_two_pass, draw_debug_overlay, square_accuracy
 from constants import (
     CLASS_NAMES,
     DATASET_DIR,
@@ -49,6 +49,7 @@ def evaluate(
     conf: float = 0.25,
     split: str = "test",
     save_vis: int = 12,
+    two_pass: bool = True,
 ) -> dict:
     if not weights.exists():
         raise FileNotFoundError(f"Weights not found: {weights}")
@@ -109,14 +110,12 @@ def evaluate(
             img = cv2.imread(str(img_path))
             if img is None:
                 continue
-            dets = _run_yolo_detections(model, img, imgsz=imgsz, conf=conf)
-            # Use predicted board box (no GT box cheating!) and GT orientation
-            board_res = detections_to_board(
+            board_res = detect_board_two_pass(
                 img,
-                dets,
-                board_box=None,
+                detect_fn=lambda bgr: _run_yolo_detections(model, bgr, imgsz=imgsz, conf=conf),
                 flipped=rec.get("flipped"),
                 conf_thresh=conf,
+                two_pass=two_pass,
             )
             gt_placement = rec["placement"]
             matched, total = square_accuracy(board_res.placement, gt_placement)
@@ -165,8 +164,13 @@ def evaluate(
                 img = cv2.imread(str(rp))
                 if img is None:
                     continue
-                dets = _run_yolo_detections(model, img, imgsz=imgsz, conf=conf)
-                res = detections_to_board(img, dets, board_box=None, flipped=None, conf_thresh=conf)
+                res = detect_board_two_pass(
+                    img,
+                    detect_fn=lambda bgr: _run_yolo_detections(model, bgr, imgsz=imgsz, conf=conf),
+                    flipped=None,
+                    conf_thresh=conf,
+                    two_pass=two_pass,
+                )
                 gt_p = gt_map.get(rp.name)
                 entry = {
                     "file": rp.name,
@@ -218,6 +222,7 @@ def main() -> None:
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--split", type=str, default="test", choices=["val", "test"])
     parser.add_argument("--save-vis", type=int, default=12)
+    parser.add_argument("--single-pass", action="store_true", help="Disable two-pass crop-and-redetect")
     args = parser.parse_args()
 
     evaluate(
@@ -227,6 +232,7 @@ def main() -> None:
         conf=args.conf,
         split=args.split,
         save_vis=args.save_vis,
+        two_pass=not args.single_pass,
     )
 
 

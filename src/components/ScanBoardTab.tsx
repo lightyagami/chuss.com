@@ -15,9 +15,12 @@ import {
 import {
   rebuildBoardFromDetections,
   scanChessScreenshot,
+  validateFenPosition,
   type BoardScanResult,
 } from '../services/boardVisionService';
 import { stockfishService, type PositionEval } from '../services/stockfishService';
+
+const CASTLING_FLAGS = ['K', 'Q', 'k', 'q'] as const;
 
 interface Props {
   depth: number;
@@ -36,16 +39,24 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
+  const evalReqIdRef = useRef<number>(0);
 
   const [isScanning, setIsScanning] = useState(false);
   const [scanResult, setScanResult] = useState<BoardScanResult | null>(null);
   const [confThresh, setConfThresh] = useState(0.30);
   const [sideToMove, setSideToMove] = useState<'w' | 'b'>('w');
   const [flippedOverride, setFlippedOverride] = useState<boolean | null>(null);
+  const [castlingOverride, setCastlingOverride] = useState<string | null>(null);
   const [fenOverride, setFenOverride] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [positionEval, setPositionEval] = useState<PositionEval | null>(null);
+
+  const invalidateEval = () => {
+    evalReqIdRef.current += 1;
+    setPositionEval(null);
+    setIsEvaluating(false);
+  };
 
   const activeDetections = useMemo(() => {
     if (!scanResult) return [];
@@ -58,11 +69,17 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
       activeDetections,
       scanResult.boardBox,
       flippedOverride,
-      sideToMove
+      sideToMove,
+      castlingOverride
     );
-  }, [scanResult, activeDetections, flippedOverride, sideToMove]);
+  }, [scanResult, activeDetections, flippedOverride, sideToMove, castlingOverride]);
 
   const fenInput = fenOverride ?? rebuilt?.fen ?? '';
+  const activeCastling = rebuilt?.castling ?? '-';
+  const fenValidation = useMemo(
+    () => (fenInput ? validateFenPosition(fenInput) : { valid: false, error: null }),
+    [fenInput]
+  );
 
   // Draw annotated detection canvas
   useEffect(() => {
@@ -115,8 +132,9 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
       return;
     }
     onError(null);
-    setPositionEval(null);
+    invalidateEval();
     setFlippedOverride(null);
+    setCastlingOverride(null);
     setFenOverride(null);
     setIsScanning(true);
 
@@ -176,16 +194,38 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
   const handleEvaluateFen = async () => {
     if (!fenInput.trim()) return;
     onError(null);
+    const check = validateFenPosition(fenInput);
+    if (!check.valid) {
+      onError(check.error || 'Illegal FEN position — cannot send to Stockfish.');
+      return;
+    }
+
+    const reqId = ++evalReqIdRef.current;
     setIsEvaluating(true);
     try {
-      const check = new Chess(fenInput.trim());
-      const res = await stockfishService.evaluatePosition(check.fen(), depth);
+      const board = new Chess(fenInput.trim());
+      const res = await stockfishService.evaluatePosition(board.fen(), depth);
+      // Drop stale result if the user edited controls/FEN while Stockfish was running
+      if (evalReqIdRef.current !== reqId) return;
       setPositionEval(res);
     } catch (err: any) {
+      if (evalReqIdRef.current !== reqId) return;
       onError(err?.message || 'Invalid FEN — fix any missing king or piece count before evaluating.');
     } finally {
-      setIsEvaluating(false);
+      if (evalReqIdRef.current === reqId) {
+        setIsEvaluating(false);
+      }
     }
+  };
+
+  const handleToggleCastling = (flag: (typeof CASTLING_FLAGS)[number]) => {
+    const current = activeCastling === '-' ? '' : activeCastling;
+    const nextChars = CASTLING_FLAGS.filter((f) =>
+      f === flag ? !current.includes(f) : current.includes(f)
+    );
+    setCastlingOverride(nextChars.length > 0 ? nextChars.join('') : '-');
+    setFenOverride(null);
+    invalidateEval();
   };
 
   const bestArrow = useMemo<Arrow[]>(() => {
@@ -264,7 +304,10 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
                 <span className="font-semibold text-slate-700 dark:text-zinc-300">
                   YOLO Detections ({activeDetections.length})
                 </span>
-                <span className="font-mono">{scanResult.inferenceMs}ms · {scanResult.gridMethod}</span>
+                <span className="font-mono">
+                  {scanResult.inferenceMs}ms · {scanResult.gridMethod}
+                  {scanResult.passes === 2 ? ' · 2-pass' : ''}
+                </span>
               </div>
               <div className="rounded-lg overflow-hidden border border-slate-200 dark:border-zinc-800 bg-black flex items-center justify-center">
                 <canvas ref={canvasRef} className="max-w-full h-auto block" />
@@ -296,14 +339,14 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
             </div>
           </div>
 
-          {rebuilt.warnings.length > 0 && (
+          {!fenValidation.valid && fenValidation.error && (
             <div className="flex items-start gap-2 p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-800 dark:text-amber-300">
               <AlertTriangle size={14} className="shrink-0 mt-0.5" />
-              <div>{rebuilt.warnings.join(' ')} Try lowering/raising the confidence slider or editing the FEN below.</div>
+              <div>{fenValidation.error}</div>
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-3 text-[11px] bg-slate-50 dark:bg-zinc-900/60 border border-slate-200 dark:border-zinc-800 rounded-lg px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2.5 text-[11px] bg-slate-50 dark:bg-zinc-900/60 border border-slate-200 dark:border-zinc-800 rounded-lg px-3 py-2">
             <label className="flex items-center gap-2 text-slate-700 dark:text-zinc-300">
               <span>Conf</span>
               <input
@@ -314,13 +357,36 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
                 value={confThresh}
                 onChange={(e) => {
                   setConfThresh(parseFloat(e.target.value));
+                  setCastlingOverride(null);
                   setFenOverride(null);
-                  setPositionEval(null);
+                  invalidateEval();
                 }}
-                className="w-24 accent-sky-500"
+                className="w-20 accent-sky-500"
               />
-              <span className="font-mono w-8">{confThresh.toFixed(2)}</span>
+              <span className="font-mono w-7">{confThresh.toFixed(2)}</span>
             </label>
+
+            <div className="flex items-center gap-1 text-slate-600 dark:text-zinc-400">
+              <span>Castle:</span>
+              {CASTLING_FLAGS.map((flag) => {
+                const enabled = activeCastling.includes(flag);
+                return (
+                  <button
+                    key={flag}
+                    type="button"
+                    onClick={() => handleToggleCastling(flag)}
+                    className={`w-5 h-5 rounded font-mono text-[10px] font-semibold border transition ${
+                      enabled
+                        ? 'bg-slate-900 dark:bg-sky-500 border-slate-900 dark:border-sky-500 text-white dark:text-slate-950'
+                        : 'bg-white dark:bg-zinc-800 border-slate-300 dark:border-zinc-700 text-slate-400 dark:text-zinc-500'
+                    }`}
+                    title={`Toggle castling right ${flag}`}
+                  >
+                    {flag}
+                  </button>
+                );
+              })}
+            </div>
 
             <div className="flex items-center gap-1 ml-auto">
               <button
@@ -328,7 +394,7 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
                 onClick={() => {
                   setSideToMove((s) => (s === 'w' ? 'b' : 'w'));
                   setFenOverride(null);
-                  setPositionEval(null);
+                  invalidateEval();
                 }}
                 className="px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 font-medium text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-700 transition"
               >
@@ -338,8 +404,9 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
                 type="button"
                 onClick={() => {
                   setFlippedOverride((prev) => !(prev ?? scanResult.flipped));
+                  setCastlingOverride(null);
                   setFenOverride(null);
-                  setPositionEval(null);
+                  invalidateEval();
                 }}
                 className="px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 font-medium text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-700 transition flex items-center gap-1"
               >
@@ -354,7 +421,7 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
               value={fenInput}
               onChange={(e) => {
                 setFenOverride(e.target.value);
-                setPositionEval(null);
+                invalidateEval();
               }}
               className="flex-1 px-2.5 py-1.5 rounded-md bg-slate-50 dark:bg-black border border-slate-300 dark:border-zinc-700 font-mono text-[11px] text-slate-900 dark:text-zinc-200 focus:outline-none focus:border-sky-500"
             />
@@ -369,8 +436,8 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
             <button
               type="button"
               onClick={handleEvaluateFen}
-              disabled={isEvaluating}
-              className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-400 text-white text-[11px] font-semibold flex items-center gap-1 shrink-0"
+              disabled={isEvaluating || !fenValidation.valid}
+              className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-400 disabled:cursor-not-allowed text-white text-[11px] font-semibold flex items-center gap-1 shrink-0"
             >
               {isEvaluating ? <Loader2 size={12} className="animate-spin" /> : <Zap size={12} />}
               Eval (d{depth})

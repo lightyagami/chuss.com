@@ -9,7 +9,7 @@ from pathlib import Path
 import cv2
 from ultralytics import YOLO
 
-from board_to_fen import Detection, detections_to_board, draw_debug_overlay
+from board_to_fen import Detection, detect_board_two_pass, draw_debug_overlay
 from constants import RUNS_DIR
 
 
@@ -19,6 +19,7 @@ def predict_image(
     imgsz: int = 416,
     conf: float = 0.25,
     flipped: bool | None = None,
+    two_pass: bool = True,
     save_overlay: Path | None = None,
 ) -> dict:
     img = cv2.imread(str(image_path))
@@ -26,18 +27,27 @@ def predict_image(
         raise FileNotFoundError(f"Could not read image: {image_path}")
 
     model = YOLO(str(weights))
-    preds = model.predict(source=img, imgsz=imgsz, conf=conf, iou=0.5, verbose=False)
-    dets: list[Detection] = []
-    if preds and preds[0].boxes is not None:
-        boxes = preds[0].boxes
-        for (x1, y1, x2, y2), c, k in zip(
-            boxes.xyxy.cpu().numpy(),
-            boxes.conf.cpu().numpy(),
-            boxes.cls.cpu().numpy(),
-        ):
-            dets.append(Detection(int(k), float(c), float(x1), float(y1), float(x2), float(y2)))
 
-    result = detections_to_board(img, dets, flipped=flipped, conf_thresh=conf)
+    def _detect(bgr):
+        preds = model.predict(source=bgr, imgsz=imgsz, conf=conf, iou=0.5, verbose=False)
+        dets: list[Detection] = []
+        if preds and preds[0].boxes is not None:
+            boxes = preds[0].boxes
+            for (x1, y1, x2, y2), c, k in zip(
+                boxes.xyxy.cpu().numpy(),
+                boxes.conf.cpu().numpy(),
+                boxes.cls.cpu().numpy(),
+            ):
+                dets.append(Detection(int(k), float(c), float(x1), float(y1), float(x2), float(y2)))
+        return dets
+
+    result = detect_board_two_pass(
+        img,
+        detect_fn=_detect,
+        flipped=flipped,
+        conf_thresh=conf,
+        two_pass=two_pass,
+    )
     if save_overlay is not None:
         vis = draw_debug_overlay(img, result)
         save_overlay.parent.mkdir(parents=True, exist_ok=True)
@@ -63,6 +73,7 @@ def main() -> None:
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--flipped", action="store_true", help="Force Black-on-bottom orientation")
     parser.add_argument("--auto-orient", action="store_true", help="Auto-detect board orientation")
+    parser.add_argument("--single-pass", action="store_true", help="Disable two-pass crop-and-redetect")
     parser.add_argument("--save", type=Path, default=None, help="Save annotated overlay image")
     parser.add_argument("--json", action="store_true", help="Print JSON output")
     args = parser.parse_args()
@@ -74,6 +85,7 @@ def main() -> None:
         imgsz=args.imgsz,
         conf=args.conf,
         flipped=flipped,
+        two_pass=not args.single_pass,
         save_overlay=args.save,
     )
     if args.json:

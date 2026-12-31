@@ -1,4 +1,5 @@
 import * as ort from 'onnxruntime-web';
+import { Chess } from 'chess.js';
 
 export interface PieceDetection {
   clsId: number;
@@ -14,8 +15,10 @@ export interface PieceDetection {
 export interface BoardScanResult {
   fen: string;
   placement: string;
+  castling: string;
   boardBox: [number, number, number, number];
   gridMethod: 'grid' | 'full_square' | 'piece_cluster' | 'center_square';
+  passes: 1 | 2;
   flipped: boolean;
   detections: PieceDetection[];
   warnings: string[];
@@ -230,11 +233,11 @@ function checkerboardScore(gray: Float32Array, sw: number, sh: number, x0: numbe
 }
 
 function detectBoardBox(
-  img: HTMLImageElement,
+  source: HTMLImageElement | HTMLCanvasElement,
+  w: number,
+  h: number,
   detections: PieceDetection[]
 ): { box: [number, number, number, number]; method: BoardScanResult['gridMethod'] } {
-  const w = img.naturalWidth;
-  const h = img.naturalHeight;
   const scale = Math.min(1, 240 / Math.max(w, h));
   const sw = Math.max(16, Math.round(w * scale));
   const sh = Math.max(16, Math.round(h * scale));
@@ -244,7 +247,7 @@ function detectBoardBox(
   c.height = sh;
   const ctx = c.getContext('2d');
   if (ctx) {
-    ctx.drawImage(img, 0, 0, sw, sh);
+    ctx.drawImage(source, 0, 0, sw, sh);
     const data = ctx.getImageData(0, 0, sw, sh).data;
     const gray = new Float32Array(sw * sh);
     for (let i = 0; i < sw * sh; i++) {
@@ -409,12 +412,87 @@ export function gridToPlacement(grid: (string | null)[][]): string {
     .join('/');
 }
 
+export function inferCastlingRights(grid: (string | null)[][]): string {
+  const rights: string[] = [];
+  if (grid[7]?.[4] === 'K') {
+    if (grid[7]?.[7] === 'R') rights.push('K');
+    if (grid[7]?.[0] === 'R') rights.push('Q');
+  }
+  if (grid[0]?.[4] === 'k') {
+    if (grid[0]?.[7] === 'r') rights.push('k');
+    if (grid[0]?.[0] === 'r') rights.push('q');
+  }
+  return rights.length > 0 ? rights.join('') : '-';
+}
+
+/**
+ * Validate a FEN before sending it to Stockfish:
+ * - Syntactically valid in chess.js
+ * - Exactly 1 White King and 1 Black King, no pawns on rank 1 or 8
+ * - Side NOT to move cannot already be in check (illegal position)
+ */
+export function validateFenPosition(fen: string): { valid: boolean; error: string | null } {
+  const trimmed = fen.trim();
+  if (!trimmed) return { valid: false, error: 'FEN is empty.' };
+
+  const parts = trimmed.split(/\s+/);
+  if (parts.length < 2) return { valid: false, error: 'Incomplete FEN string.' };
+
+  const placement = parts[0];
+  const turn = parts[1];
+  if (turn !== 'w' && turn !== 'b') {
+    return { valid: false, error: 'Side to move must be "w" or "b".' };
+  }
+
+  const ranks = placement.split('/');
+  if (ranks.length !== 8) return { valid: false, error: 'FEN must have 8 ranks.' };
+  if (/[Pp]/.test(ranks[0]) || /[Pp]/.test(ranks[7])) {
+    return { valid: false, error: 'Illegal position: pawn on rank 1 or rank 8.' };
+  }
+
+  let wk = 0;
+  let bk = 0;
+  for (const ch of placement) {
+    if (ch === 'K') wk++;
+    else if (ch === 'k') bk++;
+  }
+  if (wk !== 1) return { valid: false, error: `Illegal position: expected 1 White King, found ${wk}.` };
+  if (bk !== 1) return { valid: false, error: `Illegal position: expected 1 Black King, found ${bk}.` };
+
+  try {
+    new Chess(trimmed);
+  } catch (err: any) {
+    return { valid: false, error: err?.message || 'Invalid FEN.' };
+  }
+
+  // Check if the side NOT to move is already in check (illegal in chess)
+  try {
+    const oppTurn = turn === 'w' ? 'b' : 'w';
+    const oppFen = [placement, oppTurn, parts[2] || '-', '-', '0', '1'].join(' ');
+    const oppBoard = new Chess(oppFen);
+    if (oppBoard.inCheck()) {
+      const oppName = oppTurn === 'w' ? 'White' : 'Black';
+      const curName = turn === 'w' ? 'White' : 'Black';
+      return {
+        valid: false,
+        error: `Illegal position: ${oppName} is already in check while it is ${curName}'s turn to move. Try toggling Turn or fixing a misread piece.`,
+      };
+    }
+  } catch {
+    // If chess.js rejects the flipped FEN, surface generic error
+    return { valid: false, error: 'Illegal position: opponent king is under attack.' };
+  }
+
+  return { valid: true, error: null };
+}
+
 export function rebuildBoardFromDetections(
   detections: PieceDetection[],
   boardBox: [number, number, number, number],
   flippedOverride?: boolean | null,
-  sideToMove: 'w' | 'b' = 'w'
-): { fen: string; placement: string; flipped: boolean; warnings: string[] } {
+  sideToMove: 'w' | 'b' = 'w',
+  castlingOverride?: string | null
+): { fen: string; placement: string; castling: string; flipped: boolean; warnings: string[] } {
   const [bx0, by0, bx1, by1] = boardBox;
   const sqW = Math.max(1e-6, (bx1 - bx0) / 8);
   const sqH = Math.max(1e-6, (by1 - by0) / 8);
@@ -448,36 +526,40 @@ export function rebuildBoardFromDetections(
   }
 
   const placement = gridToPlacement(grid);
-  const flat = grid.flat().filter((c): c is string => Boolean(c));
+  const castling = castlingOverride !== undefined && castlingOverride !== null
+    ? (castlingOverride || '-')
+    : inferCastlingRights(grid);
+  const fen = `${placement} ${sideToMove} ${castling} - 0 1`;
+
   const warnings: string[] = [];
-  const wk = flat.filter((c) => c === 'K').length;
-  const bk = flat.filter((c) => c === 'k').length;
-  if (wk !== 1) warnings.push(`Expected 1 white king (K), found ${wk}.`);
-  if (bk !== 1) warnings.push(`Expected 1 black king (k), found ${bk}.`);
+  const check = validateFenPosition(fen);
+  if (!check.valid && check.error) {
+    warnings.push(check.error);
+  }
 
   return {
     placement,
-    fen: `${placement} ${sideToMove} - - 0 1`,
+    castling,
+    fen,
     flipped,
     warnings,
   };
 }
 
-export async function scanChessScreenshot(
-  image: HTMLImageElement,
-  options?: { confThresh?: number; sideToMove?: 'w' | 'b'; flipped?: boolean | null }
-): Promise<BoardScanResult> {
-  const confThresh = options?.confThresh ?? 0.25;
-  const sideToMove = options?.sideToMove ?? 'w';
-  const { session, meta } = await getSession();
+async function runYoloPass(
+  session: ort.InferenceSession,
+  meta: ModelMeta,
+  source: HTMLImageElement | HTMLCanvasElement,
+  srcW: number,
+  srcH: number,
+  confThresh: number
+): Promise<{ detections: PieceDetection[]; ms: number }> {
   const imgsz = meta.imgsz;
   const classes = meta.classes.length > 0 ? meta.classes : DEFAULT_CLASSES;
 
-  const origW = image.naturalWidth;
-  const origH = image.naturalHeight;
-  const ratio = Math.min(imgsz / origW, imgsz / origH);
-  const newW = Math.round(origW * ratio);
-  const newH = Math.round(origH * ratio);
+  const ratio = Math.min(imgsz / srcW, imgsz / srcH);
+  const newW = Math.round(srcW * ratio);
+  const newH = Math.round(srcH * ratio);
   const padX = (imgsz - newW) / 2;
   const padY = (imgsz - newH) / 2;
 
@@ -489,7 +571,7 @@ export async function scanChessScreenshot(
 
   ctx.fillStyle = 'rgb(114, 114, 114)';
   ctx.fillRect(0, 0, imgsz, imgsz);
-  ctx.drawImage(image, padX, padY, newW, newH);
+  ctx.drawImage(source, padX, padY, newW, newH);
 
   const imgData = ctx.getImageData(0, 0, imgsz, imgsz).data;
   const area = imgsz * imgsz;
@@ -504,7 +586,7 @@ export async function scanChessScreenshot(
   const tensor = new ort.Tensor('float32', floatData, [1, 3, imgsz, imgsz]);
   const t0 = performance.now();
   const outputs = await session.run({ [inputName]: tensor });
-  const inferenceMs = Math.round(performance.now() - t0);
+  const ms = Math.round(performance.now() - t0);
 
   const outTensor = outputs[session.outputNames[0]];
   const dims = outTensor.dims; // [1, 4 + numClasses, numAnchors]
@@ -533,8 +615,8 @@ export async function scanChessScreenshot(
 
     const x1 = Math.max(0, (cx - bw / 2 - padX) / ratio);
     const y1 = Math.max(0, (cy - bh / 2 - padY) / ratio);
-    const x2 = Math.min(origW, (cx + bw / 2 - padX) / ratio);
-    const y2 = Math.min(origH, (cy + bh / 2 - padY) / ratio);
+    const x2 = Math.min(srcW, (cx + bw / 2 - padX) / ratio);
+    const y2 = Math.min(srcH, (cy + bh / 2 - padY) / ratio);
 
     const code = classes[bestCls] ?? DEFAULT_CLASSES[bestCls] ?? 'wP';
     rawBoxes.push({
@@ -549,19 +631,88 @@ export async function scanChessScreenshot(
     });
   }
 
-  const detections = nms(rawBoxes, 0.5);
-  const { box: boardBox, method: gridMethod } = detectBoardBox(image, detections);
+  return { detections: nms(rawBoxes, 0.5), ms };
+}
+
+export async function scanChessScreenshot(
+  image: HTMLImageElement,
+  options?: { confThresh?: number; sideToMove?: 'w' | 'b'; flipped?: boolean | null; twoPass?: boolean }
+): Promise<BoardScanResult> {
+  const confThresh = options?.confThresh ?? 0.25;
+  const sideToMove = options?.sideToMove ?? 'w';
+  const twoPass = options?.twoPass ?? true;
+  const { session, meta } = await getSession();
+
+  const origW = image.naturalWidth;
+  const origH = image.naturalHeight;
+
+  // Pass 1: full screenshot
+  const pass1 = await runYoloPass(session, meta, image, origW, origH, confThresh);
+  let detections = pass1.detections;
+  let { box: boardBox, method: gridMethod } = detectBoardBox(image, origW, origH, detections);
+  let totalMs = pass1.ms;
+  let passes: 1 | 2 = 1;
+
+  // Pass 2: if the board occupies < 78% of either image dimension (e.g. wide monitor
+  // or surrounding UI), crop tightly to the board and re-run YOLO at full 416px resolution.
+  const [bx0, by0, bx1, by1] = boardBox;
+  const bw = bx1 - bx0;
+  const bh = by1 - by0;
+  const coverage = Math.min(bw / Math.max(1, origW), bh / Math.max(1, origH));
+
+  if (twoPass && bw >= 64 && bh >= 64 && coverage < 0.78) {
+    const padX = bw * 0.03;
+    const padY = bh * 0.03;
+    const cx0 = Math.max(0, Math.floor(bx0 - padX));
+    const cy0 = Math.max(0, Math.floor(by0 - padY));
+    const cx1 = Math.min(origW, Math.ceil(bx1 + padX));
+    const cy1 = Math.min(origH, Math.ceil(by1 + padY));
+    const cw = cx1 - cx0;
+    const ch = cy1 - cy0;
+
+    if (cw >= 64 && ch >= 64) {
+      const cropCanvas = document.createElement('canvas');
+      cropCanvas.width = cw;
+      cropCanvas.height = ch;
+      const cropCtx = cropCanvas.getContext('2d');
+      if (cropCtx) {
+        cropCtx.drawImage(image, cx0, cy0, cw, ch, 0, 0, cw, ch);
+        const pass2 = await runYoloPass(session, meta, cropCanvas, cw, ch, confThresh);
+        totalMs += pass2.ms;
+        passes = 2;
+
+        const refined = detectBoardBox(cropCanvas, cw, ch, pass2.detections);
+        boardBox = [
+          refined.box[0] + cx0,
+          refined.box[1] + cy0,
+          refined.box[2] + cx0,
+          refined.box[3] + cy0,
+        ];
+        gridMethod = refined.method;
+        detections = pass2.detections.map((d) => ({
+          ...d,
+          x1: d.x1 + cx0,
+          y1: d.y1 + cy0,
+          x2: d.x2 + cx0,
+          y2: d.y2 + cy0,
+        }));
+      }
+    }
+  }
+
   const rebuilt = rebuildBoardFromDetections(detections, boardBox, options?.flipped, sideToMove);
 
   return {
     fen: rebuilt.fen,
     placement: rebuilt.placement,
+    castling: rebuilt.castling,
     boardBox,
     gridMethod,
+    passes,
     flipped: rebuilt.flipped,
     detections,
     warnings: rebuilt.warnings,
-    inferenceMs,
+    inferenceMs: totalMs,
     imageWidth: origW,
     imageHeight: origH,
   };
