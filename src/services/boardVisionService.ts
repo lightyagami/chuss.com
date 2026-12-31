@@ -23,6 +23,7 @@ export interface BoardScanResult {
   detections: PieceDetection[];
   warnings: string[];
   inferenceMs: number;
+  totalMs: number;
   imageWidth: number;
   imageHeight: number;
 }
@@ -736,6 +737,7 @@ export async function scanChessScreenshot(
   const sideToMove = options?.sideToMove ?? 'w';
   const twoPass = options?.twoPass ?? true;
   const { session, meta } = await getSession();
+  const scanStart = performance.now();
 
   const origW = image.naturalWidth;
   const origH = image.naturalHeight;
@@ -744,7 +746,7 @@ export async function scanChessScreenshot(
   const pass1 = await runYoloPass(session, meta, image, origW, origH, confThresh);
   let detections = pass1.detections;
   let { box: boardBox, method: gridMethod } = detectBoardBox(image, origW, origH, detections);
-  let totalMs = pass1.ms;
+  let modelMs = pass1.ms;
   let passes: 1 | 2 = 1;
 
   // Pass 2: if the board occupies < 78% of either image dimension (e.g. wide monitor
@@ -772,7 +774,7 @@ export async function scanChessScreenshot(
       if (cropCtx) {
         cropCtx.drawImage(image, cx0, cy0, cw, ch, 0, 0, cw, ch);
         const pass2 = await runYoloPass(session, meta, cropCanvas, cw, ch, confThresh);
-        totalMs += pass2.ms;
+        modelMs += pass2.ms;
         passes = 2;
 
         const refined = detectBoardBox(cropCanvas, cw, ch, pass2.detections);
@@ -795,6 +797,7 @@ export async function scanChessScreenshot(
   }
 
   const rebuilt = rebuildBoardFromDetections(detections, boardBox, options?.flipped, sideToMove);
+  const totalMs = Math.round(performance.now() - scanStart);
 
   return {
     fen: rebuilt.fen,
@@ -806,7 +809,8 @@ export async function scanChessScreenshot(
     flipped: rebuilt.flipped,
     detections,
     warnings: rebuilt.warnings,
-    inferenceMs: totalMs,
+    inferenceMs: modelMs,
+    totalMs,
     imageWidth: origW,
     imageHeight: origH,
   };

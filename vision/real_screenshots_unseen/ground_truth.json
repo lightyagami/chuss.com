@@ -1,0 +1,16 @@
+{
+  "chuss_light_arrow.png": "rnbqkbnr/ppp1pp2/7p/3p2p1/3P1B2/4P3/PPP2PPP/RN1QKBNR",
+  "chuss_dark_flipped.png": "r1bqkb1r/1pp1pp2/2n2n1p/p2p2p1/3P4/3BP1BP/PPP2PP1/RN1QK1NR",
+  "lichess_sicilian_white.png": "r1b1k2r/pp2bppp/2n1pn2/q1pp4/3P4/2PBPN2/PP1N1PPP/R1BQ1RK1",
+  "lichess_flipped_black.png": "r2q1rk1/ppp2ppp/2n1bn2/2b1p3/4P3/2NP1N2/PPP1BPPP/R1BQ1RK1",
+  "lichess_tactic_check.png": "r1bq1rk1/pppp1ppp/2n2n2/2b1p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR",
+  "lichess_endgame_pawn.png": "8/5pk1/6p1/3pP2p/3P4/6P1/5P1P/6K1",
+  "lichess_flipped_endgame.png": "2r3k1/5ppp/p3p3/1p6/3N4/1P2P3/P4PPP/2R3K1",
+  "lichess_queen_promo.png": "3Q4/5pk1/6p1/8/8/6P1/5P1P/6K1",
+  "lichess_mobile_1.png": "rnbqk2r/pppp1ppp/4pn2/8/1bPP4/2N5/PP2PPPP/R1BQKBNR",
+  "lichess_mobile_2_flipped.png": "r1bqk2r/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQK2R",
+  "lichess_mobile_3_endgame.png": "8/2k5/1p3p2/p1p1p3/P1P1P3/1P3P2/2K5/8",
+  "chesscom_1.png": "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R",
+  "chesscom_2.png": "r2q1rk1/ppp2ppp/2n1bn2/2b1p3/4P3/2NP1N2/PPP1BPPP/R1BQ1RK1",
+  "chesscom_3.png": "6k1/5ppp/4p3/3pP3/3P4/2P2N2/5PPP/4R1K1"
+}

@@ -31,21 +31,32 @@ Half of the test split uses **unseen piece themes** (`kosal`, `tatiana`) and **u
 | **mAP@0.5** | **`1.0000`** (`0.9996+` across all 12 piece classes) |
 | **mAP@0.5:0.95** | **`0.9779`** |
 | **Precision / Recall** | **`0.9954` / `0.9952`** |
-| **CPU Inference (PyTorch, `imgsz=416`)** | **`13.0 ms / image`** |
-| **Browser Inference (`onnxruntime-web` WASM)** | **`~155 ms / pass`** |
+| **CPU Inference (PyTorch, `imgsz=416`)** | **`13.3 ms / image`** |
+| **Browser Latency (`1920×1080` wide, 2-pass)** | **`1,761 ms` total** (`252 ms` ONNX model + `~1,509 ms` JS 2D grid search) |
 
 ### 2. Ablation: Single-Pass vs Two-Pass Crop-and-Redetect
 Letterboxing a wide desktop screenshot (1080p / 1440p with sidebars or margins) directly to `416×416` shrinks pieces and drops recall. Localizing the board via **multi-scale 2D checkerboard search** (up to 640px working width, combining top-K Sobel edge peaks with per-row/column checkerboard border verification) and running a second YOLO pass on the tightly cropped board restores full `416×416` resolution on the 8×8 grid.
 
-#### Held-out Synthetic Test (`evaluate.py --split test`)
+#### Held-out Synthetic Test (`evaluate.py --split test` — both columns verified on current localizer)
 | Split | Single-Pass Exact FEN | Two-Pass Exact FEN | Single-Pass Square Acc | Two-Pass Square Acc |
 | --- | --- | --- | --- | --- |
-| Overall (`n=160`) | 95.6% (153/160) | **99.4% (159/160)** | 99.93% | **99.99%** |
+| Overall (`n=160`) | 96.2% (154/160) | **99.4% (159/160)** | 99.94% | **99.99%** |
 | In-Domain (`n=80`) | 97.5% (78/80) | **98.8% (79/80)** | 99.96% | **99.98%** |
-| Unseen Themes (`n=80`) | 93.8% (75/80) | **100.0% (80/80)** | 99.90% | **100.00%** |
+| Unseen Themes (`n=80`) | 95.0% (76/80) | **100.0% (80/80)** | 99.92% | **100.00%** |
 
-#### Real Lichess Screenshots Across Resolutions & Placements (`benchmark_margins.py --backend onnx`)
-Reproduce these exact numbers directly with `.venv/bin/python benchmark_margins.py --backend onnx`:
+#### Unseen Real-World Screenshots — Zero Tuning (`benchmark_margins.py --unseen --backend onnx`)
+Strictly separate from the 3 Lichess dev screenshots (`real_screenshots/`). Captured across **Chess.com** (`neo` piece set — never seen in training), **Lichess desktop** (normal & flipped, endgames, promotion, check), **Lichess mobile (`390×844`)**, and **`chuss.com`** (light/dark, flipped, best-move arrows), evaluated in a single shot without tuning:
+
+| Platform / Subset | Count | Exact FEN | Square Acc |
+| --- | --- | --- | --- |
+| **Chess.com Desktop** (`1280×800`, unseen `neo` pieces) | 3 | **3/3 (100.0%)** | 192/192 (100.00%) |
+| **Lichess Desktop** (`1280×800`, incl. 2 flipped + endgames) | 6 | **6/6 (100.0%)** | 384/384 (100.00%) |
+| **Lichess Mobile** (`390×844`, incl. flipped + endgame) | 3 | **3/3 (100.0%)** | 192/192 (100.00%) |
+| **`chuss.com`** (light + dark, flipped, move arrows) | 2 | **2/2 (100.0%)** | 128/128 (100.00%) |
+| **Total Unseen Real Set** | **14** | **14/14 (100.0%)** | **896/896 (100.00%)** |
+
+#### Margin & Resolution Stress Test on Dev Set (`benchmark_margins.py --backend onnx`)
+Reproduce directly with `.venv/bin/python benchmark_margins.py --backend onnx` (uses the 3 dev screenshots in `real_screenshots/`):
 
 | Scenario | 1-Pass Exact | **2-Pass Exact** | 1-Pass Sq% | **2-Pass Sq%** | Per-Image (2-pass) |
 | --- | --- | --- | --- | --- | --- |

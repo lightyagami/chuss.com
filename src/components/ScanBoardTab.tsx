@@ -305,8 +305,8 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
                 <span className="font-semibold text-slate-700 dark:text-zinc-300">
                   YOLO Detections ({activeDetections.length})
                 </span>
-                <span className="font-mono">
-                  {scanResult.inferenceMs}ms · {scanResult.gridMethod}
+                <span className="font-mono" title={`ONNX model: ${scanResult.inferenceMs}ms · Total end-to-end: ${scanResult.totalMs}ms`}>
+                  {scanResult.totalMs}ms ({scanResult.inferenceMs}ms model) · {scanResult.gridMethod}
                   {scanResult.passes === 2 ? ' · 2-pass' : ''}
                 </span>
               </div>

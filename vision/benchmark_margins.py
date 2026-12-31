@@ -193,13 +193,52 @@ def run_benchmark(backend: str = "onnx", imgsz: int = 416, conf: float = 0.25) -
     return report
 
 
+def run_unseen_eval(
+    unseen_dir: Path,
+    backend: str = "onnx",
+    imgsz: int = 416,
+    conf: float = 0.25,
+) -> dict:
+    gt_path = unseen_dir / "ground_truth.json"
+    gt = json.loads(gt_path.read_text(encoding="utf-8"))
+    if backend == "onnx":
+        detect_fn = _make_onnx_detector(PUBLIC_MODELS_DIR / "chess_yolo.onnx", imgsz=imgsz, conf=conf)
+    else:
+        detect_fn = _make_pt_detector(RUNS_DIR / "chess_yolo11n" / "weights" / "best.pt", imgsz=imgsz, conf=conf)
+
+    exact = 0
+    sq_ok = 0
+    sq_tot = 0
+    print(f"\n=== UNSEEN REAL SCREENSHOTS BENCHMARK ({backend.upper()}, {unseen_dir.name}) ===")
+    print(f"{'File':30s} | {'Sq':6s} | {'Exact':5s} | {'Flip':5s} | {'Method':20s}")
+    print("-" * 76)
+    for fname, gt_fen in gt.items():
+        img = cv2.imread(str(unseen_dir / fname))
+        if img is None:
+            continue
+        res = detect_board_two_pass(img, detect_fn, flipped=None, conf_thresh=conf, two_pass=True)
+        m, t = square_accuracy(res.placement, gt_fen)
+        ok = m == t
+        exact += int(ok)
+        sq_ok += m
+        sq_tot += t
+        print(f"{fname:30s} | {m:2d}/{t} | {'YES' if ok else 'NO':5s} | {str(res.flipped):5s} | {res.grid_method:20s}")
+    print("-" * 76)
+    print(f"TOTAL: Exact={exact}/{len(gt)} ({exact/len(gt)*100:.1f}%) | Square={sq_ok}/{sq_tot} ({sq_ok/sq_tot*100:.2f}%)")
+    return {"exact": exact, "total": len(gt), "sq_ok": sq_ok, "sq_tot": sq_tot}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark 1-pass vs 2-pass across resolutions and placements.")
     parser.add_argument("--backend", choices=["onnx", "pt"], default="onnx")
     parser.add_argument("--imgsz", type=int, default=416)
     parser.add_argument("--conf", type=float, default=0.25)
+    parser.add_argument("--unseen", action="store_true", help="Evaluate held-out real_screenshots_unseen/ set")
     args = parser.parse_args()
-    run_benchmark(backend=args.backend, imgsz=args.imgsz, conf=args.conf)
+    if args.unseen:
+        run_unseen_eval(REAL_SCREENSHOTS_DIR.parent / "real_screenshots_unseen", backend=args.backend, imgsz=args.imgsz, conf=args.conf)
+    else:
+        run_benchmark(backend=args.backend, imgsz=args.imgsz, conf=args.conf)
 
 
 if __name__ == "__main__":
