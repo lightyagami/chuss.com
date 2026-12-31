@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import {
   rebuildBoardFromDetections,
-  scanChessScreenshot,
+  scanChessFileInWorker,
   validateFenPosition,
   type BoardScanResult,
 } from '../services/boardVisionService';
@@ -151,8 +151,8 @@ export const ScanBoardTab: React.FC<Props> = ({ depth, onError }) => {
       URL.revokeObjectURL(url);
       imageRef.current = img;
 
-      // Scan with low base threshold so the slider can filter instantaneously
-      const result = await scanChessScreenshot(img, {
+      // Scan off the main thread in a Web Worker with low base threshold so the slider filters live
+      const result = await scanChessFileInWorker(file, img, {
         confThresh: 0.15,
         sideToMove,
         flipped: null,

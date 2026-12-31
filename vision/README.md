@@ -32,7 +32,7 @@ Half of the test split uses **unseen piece themes** (`kosal`, `tatiana`) and **u
 | **mAP@0.5:0.95** | **`0.9779`** |
 | **Precision / Recall** | **`0.9954` / `0.9952`** |
 | **CPU Inference (PyTorch, `imgsz=416`)** | **`13.3 ms / image`** |
-| **Browser Latency (`1920×1080` wide, 2-pass)** | **`1,761 ms` total** (`252 ms` ONNX model + `~1,509 ms` JS 2D grid search) |
+| **Browser Latency (`1920×1080` wide, 2-pass, Web Worker)** | **`396 ms` warm** (`254 ms` ONNX model + `142 ms` integral-image grid search & preprocessing, down from `1,761 ms` before optimization; zero UI freeze) |
 
 ### 2. Ablation: Single-Pass vs Two-Pass Crop-and-Redetect
 Letterboxing a wide desktop screenshot (1080p / 1440p with sidebars or margins) directly to `416×416` shrinks pieces and drops recall. Localizing the board via **multi-scale 2D checkerboard search** (up to 640px working width, combining top-K Sobel edge peaks with per-row/column checkerboard border verification) and running a second YOLO pass on the tightly cropped board restores full `416×416` resolution on the 8×8 grid.

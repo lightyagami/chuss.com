@@ -98,6 +98,28 @@ function nms(boxes: PieceDetection[], iouThresh = 0.5): PieceDetection[] {
   return kept;
 }
 
+type DrawableSource = HTMLImageElement | HTMLCanvasElement | OffscreenCanvas | ImageBitmap;
+type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
+type Any2DContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+function createWorkCanvas(w: number, h: number): { canvas: AnyCanvas; ctx: Any2DContext } {
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Could not initialize 2D canvas context.');
+    return { canvas, ctx };
+  }
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Could not initialize OffscreenCanvas 2D context.');
+    return { canvas, ctx };
+  }
+  throw new Error('No 2D canvas implementation available.');
+}
+
 function median(values: number[]): number {
   if (values.length === 0) return 0;
   const s = [...values].sort((a, b) => a - b);
@@ -171,39 +193,83 @@ function topAxisCandidates(
     scores[start] = score;
   }
 
-  const indices = Array.from({ length: numStarts }, (_, i) => i).sort((a, b) => scores[b] - scores[a]);
+  // O(K * N) top-K selection with minimum spacing (avoids allocating/sorting index arrays)
   const picked: Array<[number, number]> = [];
   const minSep = Math.max(4, Math.floor(step / 2));
-  for (const st of indices) {
-    if (picked.every(([prev]) => Math.abs(st - prev) >= minSep)) {
-      picked.push([st, scores[st]]);
-      if (picked.length >= topK) break;
+  for (let k = 0; k < topK; k++) {
+    let bestSt = -1;
+    let bestSc = -1e9;
+    for (let st = 0; st < numStarts; st++) {
+      const sc = scores[st];
+      if (sc <= bestSc) continue;
+      let tooClose = false;
+      for (let p = 0; p < picked.length; p++) {
+        if (Math.abs(st - picked[p][0]) < minSep) {
+          tooClose = true;
+          break;
+        }
+      }
+      if (!tooClose) {
+        bestSc = sc;
+        bestSt = st;
+      }
     }
+    if (bestSt < 0) break;
+    picked.push([bestSt, bestSc]);
   }
   return picked;
 }
 
-function checkerboardScore(gray: Float32Array, sw: number, sh: number, x0: number, y0: number, step: number): number {
+/** Build a (sh+1) x (sw+1) 2D summed-area table (integral image) in O(sw * sh). */
+function buildIntegralImage(gray: Float32Array, sw: number, sh: number): Float64Array {
+  const stride = sw + 1;
+  const sat = new Float64Array((sh + 1) * stride);
+  for (let y = 0; y < sh; y++) {
+    let rowSum = 0;
+    const srcOff = y * sw;
+    const dstOff = (y + 1) * stride;
+    const prevOff = y * stride;
+    for (let x = 0; x < sw; x++) {
+      rowSum += gray[srcOff + x];
+      sat[dstOff + x + 1] = sat[prevOff + x + 1] + rowSum;
+    }
+  }
+  return sat;
+}
+
+/** O(1) inner-square checkerboard alternation scorer using the 2D integral image. */
+function checkerboardScore(
+  sat: Float64Array,
+  sw: number,
+  sh: number,
+  x0: number,
+  y0: number,
+  step: number
+): number {
   if (x0 < 0 || y0 < 0 || x0 + 8 * step > sw || y0 + 8 * step > sh || step < 6) return 0;
   const m = Math.max(1, Math.floor(step / 4));
-  const grid: number[][] = Array.from({ length: 8 }, () => Array(8).fill(0));
+  const inner = step - 2 * m;
+  if (inner <= 0) return 0;
+  const invArea = 1 / (inner * inner);
+  const stride = sw + 1;
+
+  const grid = new Float64Array(64);
   const evens: number[] = [];
   const odds: number[] = [];
 
   for (let r = 0; r < 8; r++) {
+    const sy0 = y0 + r * step + m;
+    const sy1 = sy0 + inner;
+    const off0 = sy0 * stride;
+    const off1 = sy1 * stride;
     for (let c = 0; c < 8; c++) {
-      const sy0 = y0 + r * step + m;
-      const sy1 = y0 + (r + 1) * step - m;
       const sx0 = x0 + c * step + m;
-      const sx1 = x0 + (c + 1) * step - m;
-      const vals: number[] = [];
-      for (let y = sy0; y < sy1; y++) {
-        for (let x = sx0; x < sx1; x++) vals.push(gray[y * sw + x]);
-      }
-      const med = median(vals);
-      grid[r][c] = med;
-      if ((r + c) % 2 === 0) evens.push(med);
-      else odds.push(med);
+      const sx1 = sx0 + inner;
+      const sum = sat[off1 + sx1] - sat[off0 + sx1] - sat[off1 + sx0] + sat[off0 + sx0];
+      const avg = sum * invArea;
+      grid[r * 8 + c] = avg;
+      if (((r + c) & 1) === 0) evens.push(avg);
+      else odds.push(avg);
     }
   }
 
@@ -212,28 +278,37 @@ function checkerboardScore(gray: Float32Array, sw: number, sh: number, x0: numbe
   const globalDiff = Math.abs(medEven - medOdd);
   const sign = medEven >= medOdd ? 1 : -1;
 
-  const rowDiffs: number[] = [];
-  const colDiffs: number[] = [];
+  let minEdge = Infinity;
+  let minAll = Infinity;
+  const re = [0, 0, 0, 0];
+  const ro = [0, 0, 0, 0];
+  const ce = [0, 0, 0, 0];
+  const co = [0, 0, 0, 0];
+
   for (let i = 0; i < 8; i++) {
-    const re: number[] = [];
-    const ro: number[] = [];
-    const ce: number[] = [];
-    const co: number[] = [];
+    let ei = 0;
+    let oi = 0;
     for (let j = 0; j < 8; j++) {
-      if ((i + j) % 2 === 0) {
-        re.push(grid[i][j]);
-        ce.push(grid[j][i]);
+      if (((i + j) & 1) === 0) {
+        re[ei] = grid[i * 8 + j];
+        ce[ei] = grid[j * 8 + i];
+        ei++;
       } else {
-        ro.push(grid[i][j]);
-        co.push(grid[j][i]);
+        ro[oi] = grid[i * 8 + j];
+        co[oi] = grid[j * 8 + i];
+        oi++;
       }
     }
-    rowDiffs.push(sign * (median(re) - median(ro)));
-    colDiffs.push(sign * (median(ce) - median(co)));
+    const rd = sign * (median(re) - median(ro));
+    const cd = sign * (median(ce) - median(co));
+    if (rd < minAll) minAll = rd;
+    if (cd < minAll) minAll = cd;
+    if (i === 0 || i === 7) {
+      if (rd < minEdge) minEdge = rd;
+      if (cd < minEdge) minEdge = cd;
+    }
   }
 
-  const minEdge = Math.min(rowDiffs[0], rowDiffs[7], colDiffs[0], colDiffs[7]);
-  const minAll = Math.min(...rowDiffs, ...colDiffs);
   return (
     0.35 * Math.min(1, Math.max(0, globalDiff) / 40) +
     0.45 * Math.min(1, Math.max(-1, minEdge) / 25) +
@@ -242,7 +317,7 @@ function checkerboardScore(gray: Float32Array, sw: number, sh: number, x0: numbe
 }
 
 function detectBoardBox(
-  source: HTMLImageElement | HTMLCanvasElement,
+  source: DrawableSource,
   w: number,
   h: number,
   detections: PieceDetection[]
@@ -253,10 +328,7 @@ function detectBoardBox(
   const sw = Math.max(16, Math.round(w * scale));
   const sh = Math.max(16, Math.round(h * scale));
 
-  const c = document.createElement('canvas');
-  c.width = sw;
-  c.height = sh;
-  const ctx = c.getContext('2d');
+  const { ctx } = createWorkCanvas(sw, sh);
   if (ctx) {
     ctx.drawImage(source, 0, 0, sw, sh);
     const data = ctx.getImageData(0, 0, sw, sh).data;
@@ -264,6 +336,7 @@ function detectBoardBox(
     for (let i = 0; i < sw * sh; i++) {
       gray[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
     }
+    const sat = buildIntegralImage(gray, sw, sh);
 
     const gxProj = new Float32Array(sw);
     const gyProj = new Float32Array(sh);
@@ -312,7 +385,7 @@ function detectBoardBox(
 
       for (const [x0, sx] of xCands) {
         for (const [y0, sy] of yCands) {
-          const chk = checkerboardScore(gray, sw, sh, x0, y0, step);
+          const chk = checkerboardScore(sat, sw, sh, x0, y0, step);
           if (chk < 0.25) continue;
           let inlierBonus = 0;
           if (detXs.length > 0) {
@@ -346,7 +419,7 @@ function detectBoardBox(
         for (const dy of [-bestStep, 0, bestStep]) {
           const cy0 = ry0 + dy;
           if (cy0 < 0 || cy0 + span > sh || (dx === 0 && dy === 0)) continue;
-          const chk = checkerboardScore(gray, sw, sh, cx0, cy0, bestStep);
+          const chk = checkerboardScore(sat, sw, sh, cx0, cy0, bestStep);
           if (chk < 0.30) continue;
           let inlierBonus = 0;
           if (detXs.length > 0) {
@@ -377,7 +450,7 @@ function detectBoardBox(
     // Also score exact full-square candidate for tightly cropped boards
     if (Math.max(w, h) / Math.max(1, Math.min(w, h)) <= 1.05) {
       const fullStep = Math.min(sw, sh) / 8;
-      const fullChk = checkerboardScore(gray, sw, sh, 0, 0, Math.floor(fullStep));
+      const fullChk = checkerboardScore(sat, sw, sh, 0, 0, Math.floor(fullStep));
       let fullScore = 1.45 * fullChk;
       if (detXs.length > 0) {
         const phx = detXs.map((v) => Math.abs((((v * scale) / fullStep) % 1 + 1) % 1 - 0.5));
@@ -644,7 +717,7 @@ export function rebuildBoardFromDetections(
 async function runYoloPass(
   session: ort.InferenceSession,
   meta: ModelMeta,
-  source: HTMLImageElement | HTMLCanvasElement,
+  source: DrawableSource,
   srcW: number,
   srcH: number,
   confThresh: number
@@ -658,11 +731,7 @@ async function runYoloPass(
   const padX = (imgsz - newW) / 2;
   const padY = (imgsz - newH) / 2;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = imgsz;
-  canvas.height = imgsz;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Could not initialize canvas for YOLO preprocessing.');
+  const { ctx } = createWorkCanvas(imgsz, imgsz);
 
   ctx.fillStyle = 'rgb(114, 114, 114)';
   ctx.fillRect(0, 0, imgsz, imgsz);
@@ -729,8 +798,10 @@ async function runYoloPass(
   return { detections: nms(rawBoxes, 0.5), ms };
 }
 
-export async function scanChessScreenshot(
-  image: HTMLImageElement,
+export async function scanChessSource(
+  source: DrawableSource,
+  origW: number,
+  origH: number,
   options?: { confThresh?: number; sideToMove?: 'w' | 'b'; flipped?: boolean | null; twoPass?: boolean }
 ): Promise<BoardScanResult> {
   const confThresh = options?.confThresh ?? 0.25;
@@ -739,13 +810,10 @@ export async function scanChessScreenshot(
   const { session, meta } = await getSession();
   const scanStart = performance.now();
 
-  const origW = image.naturalWidth;
-  const origH = image.naturalHeight;
-
   // Pass 1: full screenshot
-  const pass1 = await runYoloPass(session, meta, image, origW, origH, confThresh);
+  const pass1 = await runYoloPass(session, meta, source, origW, origH, confThresh);
   let detections = pass1.detections;
-  let { box: boardBox, method: gridMethod } = detectBoardBox(image, origW, origH, detections);
+  let { box: boardBox, method: gridMethod } = detectBoardBox(source, origW, origH, detections);
   let modelMs = pass1.ms;
   let passes: 1 | 2 = 1;
 
@@ -767,32 +835,27 @@ export async function scanChessScreenshot(
     const ch = cy1 - cy0;
 
     if (cw >= 64 && ch >= 64) {
-      const cropCanvas = document.createElement('canvas');
-      cropCanvas.width = cw;
-      cropCanvas.height = ch;
-      const cropCtx = cropCanvas.getContext('2d');
-      if (cropCtx) {
-        cropCtx.drawImage(image, cx0, cy0, cw, ch, 0, 0, cw, ch);
-        const pass2 = await runYoloPass(session, meta, cropCanvas, cw, ch, confThresh);
-        modelMs += pass2.ms;
-        passes = 2;
+      const { canvas: cropCanvas, ctx: cropCtx } = createWorkCanvas(cw, ch);
+      cropCtx.drawImage(source, cx0, cy0, cw, ch, 0, 0, cw, ch);
+      const pass2 = await runYoloPass(session, meta, cropCanvas, cw, ch, confThresh);
+      modelMs += pass2.ms;
+      passes = 2;
 
-        const refined = detectBoardBox(cropCanvas, cw, ch, pass2.detections);
-        boardBox = [
-          refined.box[0] + cx0,
-          refined.box[1] + cy0,
-          refined.box[2] + cx0,
-          refined.box[3] + cy0,
-        ];
-        gridMethod = refined.method;
-        detections = pass2.detections.map((d) => ({
-          ...d,
-          x1: d.x1 + cx0,
-          y1: d.y1 + cy0,
-          x2: d.x2 + cx0,
-          y2: d.y2 + cy0,
-        }));
-      }
+      const refined = detectBoardBox(cropCanvas, cw, ch, pass2.detections);
+      boardBox = [
+        refined.box[0] + cx0,
+        refined.box[1] + cy0,
+        refined.box[2] + cx0,
+        refined.box[3] + cy0,
+      ];
+      gridMethod = refined.method;
+      detections = pass2.detections.map((d) => ({
+        ...d,
+        x1: d.x1 + cx0,
+        y1: d.y1 + cy0,
+        x2: d.x2 + cx0,
+        y2: d.y2 + cy0,
+      }));
     }
   }
 
@@ -814,4 +877,77 @@ export async function scanChessScreenshot(
     imageWidth: origW,
     imageHeight: origH,
   };
+}
+
+export async function scanChessScreenshot(
+  image: HTMLImageElement,
+  options?: { confThresh?: number; sideToMove?: 'w' | 'b'; flipped?: boolean | null; twoPass?: boolean }
+): Promise<BoardScanResult> {
+  return scanChessSource(image, image.naturalWidth, image.naturalHeight, options);
+}
+
+let visionWorker: Worker | null = null;
+let workerReqId = 0;
+const workerPending = new Map<
+  number,
+  { resolve: (res: BoardScanResult) => void; reject: (err: Error) => void }
+>();
+
+function getVisionWorker(): Worker | null {
+  if (
+    typeof Worker === 'undefined' ||
+    typeof OffscreenCanvas === 'undefined' ||
+    typeof createImageBitmap === 'undefined'
+  ) {
+    return null;
+  }
+  if (!visionWorker) {
+    visionWorker = new Worker(new URL('../workers/boardVision.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+    visionWorker.onmessage = (
+      e: MessageEvent<{ id: number; result?: BoardScanResult; error?: string }>
+    ) => {
+      const { id, result, error } = e.data;
+      const entry = workerPending.get(id);
+      if (!entry) return;
+      workerPending.delete(id);
+      if (error || !result) entry.reject(new Error(error || 'Worker scan failed.'));
+      else entry.resolve(result);
+    };
+    visionWorker.onerror = (err) => {
+      for (const [, entry] of workerPending) {
+        entry.reject(new Error(err.message || 'Board vision worker crashed.'));
+      }
+      workerPending.clear();
+      visionWorker?.terminate();
+      visionWorker = null;
+    };
+  }
+  return visionWorker;
+}
+
+/**
+ * Run YOLO + 2D grid scan off the main UI thread via Web Worker + OffscreenCanvas.
+ * Falls back transparently to main-thread `scanChessScreenshot` if unavailable.
+ */
+export async function scanChessFileInWorker(
+  file: Blob,
+  fallbackImage: HTMLImageElement,
+  options?: { confThresh?: number; sideToMove?: 'w' | 'b'; flipped?: boolean | null; twoPass?: boolean }
+): Promise<BoardScanResult> {
+  const worker = getVisionWorker();
+  if (!worker) {
+    return scanChessScreenshot(fallbackImage, options);
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const id = ++workerReqId;
+    return await new Promise<BoardScanResult>((resolve, reject) => {
+      workerPending.set(id, { resolve, reject });
+      worker.postMessage({ id, bitmap, options }, [bitmap]);
+    });
+  } catch {
+    return scanChessScreenshot(fallbackImage, options);
+  }
 }
